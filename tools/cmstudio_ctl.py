@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+"""CMStudio external controller (no API, uses Win32 WM_COMMAND).
+
+Verifiable facts:
+  * CMStudio.exe has no scripting/COM/network API. Serial API exists only for
+    the physical Dais experiment box.
+  * Menu commands are dispatched as WM_COMMAND to the main window
+    (class "Dais-CMStudio"). Command IDs were recovered by static DFM parsing
+    plus runtime GetMenuItemID; see 08-CMStudio外部控制方案.md.
+  * Register values are exposed as child-window captions (TPanel texts).
+  * Assembler/runtime messages are written into the "信息" TListBox and can be
+    read across processes with LB_GETTEXT (Windows marshals the local buffer).
+  * Pop-up error boxes are enumerated as top-level windows of the same PID;
+    their text is read with WM_GETTEXT. Shell file-dialog errors have no
+    readable text, so a PrintWindow screenshot is provided as a fallback.
+
+Usage:
+  python cmstudio_ctl.py status
+  python cmstudio_ctl.py open --file "E:/.../abc.ASM"   # 后台打开，无需前台
+  python cmstudio_ctl.py load
+  python cmstudio_ctl.py reset
+  python cmstudio_ctl.py ustep [count]
+  python cmstudio_ctl.py tick [count]
+  python cmstudio_ctl.py pstep [count]
+  python cmstudio_ctl.py mstep [count]
+  python cmstudio_ctl.py run
+  python cmstudio_ctl.py pause
+  python cmstudio_ctl.py trace --steps 40 --cmd ustep --out trace.csv
+  python cmstudio_ctl.py messages          # 信息面板全部输出 + 错误行
+  python cmstudio_ctl.py feedback          # 信息面板 + 弹窗，统一反馈
+  python cmstudio_ctl.py dismiss           # 只关闭报错弹窗（不动主窗口）
+  python cmstudio_ctl.py shot --target main --out shot.png
+  python cmstudio_ctl.py shot --target error --out err.png
+  python cmstudio_ctl.py serve --port 8765
+"""
+import argparse, ctypes, csv, json, os, re, struct, sys, time, zlib
+from ctypes import wintypes
+
+u = ctypes.windll.user32
+gdi = ctypes.windll.gdi32
+try:  # keep window rectangles in physical pixels for screenshots
+    u.SetProcessDPIAware()
+except Exception:
+    pass
+
+# ---- Command IDs (verified 2026-11-30 against running CMStudio) ----
+CMD = {
+    'open':       0x0003,  # 文件→打开 / FOpenClick（会弹出模态对话框）
+    'load':       0x001E,  # 汇编并装载 / AAsmDebugClick
+    'load_is':    0x0008,  # 调入指令系统/微程序 / FLoadIMPClick
+    'reset':      0x0032,  # 复位 / RResetClick
+    'run':        0x0023,  # 全速运行 / RRunClick
+    'pause':      0x0031,  # 暂停 / RPauseClick
+    'tick':       0x0027,  # 单拍运行微指令 / RSTimeClick
+    'ustep':      0x0028,  # 单步运行微指令 / RUStepClick
+    'pstep':      0x0029,  # 单步运行机器指令 / RPStepClick
+    'mstep':      0x002A,  # 宏单步运行机器指令 / RMStepClick
+    'astime':     0x002C,  # 自动单拍
+    'austep':     0x002D,  # 自动微单步
+    'apstep':     0x002E,  # 自动机器单步
+    'amstep':     0x002F,  # 自动宏单步
+    'interrupt':  0x0034,  # 中断输入
+    'config':     0x0036,  # 设置工作方式（会弹窗，仅用于探测）
+    'comm':       0x0037,  # 搜索通信端口（会弹窗）
+    'reconnect':  0x003C,  # 重新联机
+}
+WATCH = ['uPC', 'PC', 'IR', 'uM', 'AX', 'BX', 'CX', 'DX', 'SP',
+         'AR', 'ROM', 'DBUS', 'FUN', 'IO', 'IMA', 'XIO']
+
+WM_SETTEXT = 0x000C
+WM_GETTEXT = 0x000D
+WM_GETTEXTLENGTH = 0x000E
+WM_CLOSE = 0x0010
+WM_COMMAND = 0x0111
+LB_GETTEXT = 0x0189
+LB_GETTEXTLEN = 0x018A
+LB_GETCOUNT = 0x018B
+ERROR_KEYWORDS = ('错误', '失败', '异常', '警告', 'error', 'fail',
+                  'warning', 'exception', 'undefined', 'invalid')
+# Never send WM_CLOSE to these: closing TApplication terminates CMStudio.
+PROTECTED_CLASSES = {'Dais-CMStudio', 'TApplication', 'THintWindow'}
+
+# ---- Win32 helpers ----
+def find_window(classname=None, pid=None, visible=True):
+    out = []
+    CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(h, _):
+        if visible and not u.IsWindowVisible(h): return True
+        p = wintypes.DWORD(); u.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if pid is not None and p.value != pid: return True
+        c = ctypes.create_string_buffer(256)
+        u.GetClassNameA(h, c, 256)
+        cn = c.value.decode('latin1')
+        if classname and cn != classname: return True
+        out.append((h, cn, window_text(h)))
+        return True
+    u.EnumWindows(CB(cb), 0)
+    return out
+
+def window_text(h):
+    n = u.GetWindowTextLengthA(h)
+    b = ctypes.create_string_buffer(n+1)
+    u.GetWindowTextA(h, b, n+1)
+    return b.value.decode('gbk', errors='replace')
+
+def control_text(h):
+    """WM_GETTEXT works across processes (user32 marshals the local buffer)."""
+    try:
+        n = u.SendMessageW(h, WM_GETTEXTLENGTH, 0, 0)
+        if n <= 0 or n > 65535: return ''
+        b = ctypes.create_unicode_buffer(n + 1)
+        got = u.SendMessageW(h, WM_GETTEXT, n + 1, b)
+        return b.value if got else ''
+    except Exception:
+        return ''
+
+def class_of(h):
+    b = ctypes.create_string_buffer(256)
+    u.GetClassNameA(h, b, 256)
+    return b.value.decode('latin1', 'replace')
+
+def find_main():
+    wins = find_window('Dais-CMStudio')
+    if not wins:
+        raise RuntimeError('CMStudio main window not found; start CMStudio first')
+    return wins[0][0]
+
+def status(hwnd=None):
+    hwnd = hwnd or find_main()
+    out = {}
+    CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(x, _):
+        t = window_text(x)
+        if '=' in t and len(t) < 48:
+            k, v = t.split('=', 1)
+            k = k.strip()
+            if k and len(k) <= 12 and not k[0].isdigit():
+                out[k] = v.strip()
+        return True
+    u.EnumChildWindows(hwnd, CB(cb), 0)
+    return {k: out.get(k) for k in WATCH if k in out}
+
+def send(cmd, hwnd=None, timeout_ms=3000):
+    hwnd = hwnd or find_main()
+    if isinstance(cmd, str):
+        if cmd not in CMD: raise KeyError(f'unknown command {cmd}; know: {list(CMD)}')
+        cmd = CMD[cmd]
+    r = wintypes.DWORD()
+    ok = u.SendMessageTimeoutW(hwnd, WM_COMMAND, cmd & 0xffff, 0, 0x0002,
+                               timeout_ms, ctypes.byref(r))
+    if not ok:
+        # A modal error box is the usual cause; surface what it says.
+        fb = feedback(hwnd)
+        bits = fb['errors'] + [d['detail'] for d in fb['error_dialogs']]
+        extra = f"; feedback: {' | '.join(bits)}" if bits else ''
+        raise RuntimeError(f'WM_COMMAND 0x{cmd:04X} timed out{extra}')
+    return r.value
+
+# ---- Feedback: 信息面板 + 弹窗 ----
+def find_info_list(hwnd=None):
+    hwnd = hwnd or find_main()
+    found = []
+    CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(x, _):
+        if class_of(x) == 'TListBox': found.append(x)
+        return True
+    u.EnumChildWindows(hwnd, CB(cb), 0)
+    return found[0] if found else 0
+
+def messages(hwnd=None):
+    """All lines of CMStudio's 信息 panel (assembler/runtime feedback)."""
+    h = find_info_list(hwnd or find_main())
+    if not h: return []
+    n = u.SendMessageW(h, LB_GETCOUNT, 0, 0)
+    if n <= 0 or n > 10000: return []
+    out = []
+    for i in range(n):
+        length = u.SendMessageW(h, LB_GETTEXTLEN, i, 0)
+        if length < 0 or length > 8192: continue
+        b = ctypes.create_unicode_buffer(length + 2)
+        got = u.SendMessageW(h, LB_GETTEXT, i, b)
+        if got >= 0: out.append(b.value)
+    return out
+
+def is_error_line(s):
+    low = str(s).lower()
+    if not any(k in low for k in ERROR_KEYWORDS): return False
+    # "语法错误: 0" is a success counter, not an error.
+    m = re.search(r'(?:错误|errors?)\s*[:：]\s*(\d+)', low)
+    if m and int(m.group(1)) == 0: return False
+    return True
+
+def error_lines(msgs):
+    """Summary counter plus the 行号 detail lines that explain the error."""
+    out = [m for m in msgs if is_error_line(m)]
+    if any(re.search(r'(?:错误|errors?)\s*[:：]\s*[1-9]', str(m).lower())
+           for m in out):
+        for m in msgs:
+            low = str(m).lower()
+            if (re.match(r'\s*行号\s*\d+', str(m))
+                    or any(k in low for k in ('未找到', '未定义',
+                                              'unrecognized', 'misalligned'))):
+                if m not in out: out.append(m)
+    return out
+
+def dialogs(pid=None, hwnd=None):
+    """Visible top-level windows of the same process except the main window."""
+    if hwnd is None:
+        hwnd = find_main()
+    if pid is None:
+        pid = _pid_of(hwnd)
+    out = []
+    for h, cls, title in find_window(pid=pid):
+        if h == hwnd or cls in PROTECTED_CLASSES:
+            continue
+        texts = []
+        CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def cb(x, _):
+            t = control_text(x)
+            if t: texts.append(t)
+            return True
+        u.EnumChildWindows(h, CB(cb), 0)
+        detail = ' | '.join(t for t in [title] + texts if t)
+        out.append({'hwnd': hex(h), 'class': cls, 'title': title,
+                    'texts': texts, 'detail': detail[:800]})
+    return out
+
+def looks_like_error(d):
+    low = d.get('detail', '').lower()
+    if any(k in low for k in ERROR_KEYWORDS): return True
+    # Windows shell file-open error: title "打开", only an "确定" button.
+    if (d.get('class') == '#32770' and len(d.get('texts', [])) <= 3
+            and not any(t.startswith('文件名') for t in d.get('texts', []))):
+        return True
+    return False
+
+def dismiss_dialogs(items=None, hwnd=None, errors_only=False):
+    """Close pop-ups only; protected windows are never touched."""
+    items = items if items is not None else dialogs(hwnd=hwnd)
+    closed = []
+    for d in items:
+        h = int(d['hwnd'], 16)
+        if errors_only and not looks_like_error(d): continue
+        if not u.IsWindow(h) or class_of(h) in PROTECTED_CLASSES: continue
+        u.PostMessageW(h, WM_CLOSE, 0, 0)
+        closed.append(d['hwnd'])
+    return closed
+
+def feedback(hwnd=None, dismiss=False, shot_path=''):
+    hwnd = hwnd or find_main()
+    msgs = messages(hwnd)
+    ds = dialogs(hwnd=hwnd)
+    errs = error_lines(msgs)
+    errds = [d for d in ds if looks_like_error(d)]
+    out = {'messages': msgs, 'errors': errs, 'dialogs': ds,
+           'error_dialogs': errds}
+    if errds and shot_path:
+        try:
+            out['screenshot'] = capture_window(int(errds[0]['hwnd'], 16), shot_path)['file']
+        except Exception as ex:
+            out['screenshot_error'] = str(ex)
+    if dismiss:
+        out['dismissed'] = dismiss_dialogs(ds, errors_only=True)
+    return out
+
+# ---- Screenshot: PrintWindow -> PNG, no third-party dependency ----
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [('biSize', wintypes.DWORD), ('biWidth', wintypes.LONG),
+                ('biHeight', wintypes.LONG), ('biPlanes', wintypes.WORD),
+                ('biBitCount', wintypes.WORD), ('biCompression', wintypes.DWORD),
+                ('biSizeImage', wintypes.DWORD),
+                ('biXPelsPerMeter', wintypes.LONG),
+                ('biYPelsPerMeter', wintypes.LONG),
+                ('biClrUsed', wintypes.DWORD), ('biClrImportant', wintypes.DWORD)]
+
+def _png_chunk(tag, data):
+    return (struct.pack('>I', len(data)) + tag + data
+            + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+
+def _png_bytes(w, h, raw):
+    return (b'\x89PNG\r\n\x1a\n'
+            + _png_chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+            + _png_chunk(b'IDAT', zlib.compress(raw, 6))
+            + _png_chunk(b'IEND', b''))
+
+def _grab(hwnd, box, flags):
+    l, t, r, b = box
+    w, h = r - l, b - t
+    screen = u.GetDC(0)
+    mem = gdi.CreateCompatibleDC(screen)
+    if not mem:
+        u.ReleaseDC(0, screen)
+        raise RuntimeError('CreateCompatibleDC failed')
+    bi = BITMAPINFOHEADER()
+    bi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bi.biWidth, bi.biHeight = w, -h  # top-down DIB
+    bi.biPlanes, bi.biBitCount, bi.biCompression = 1, 32, 0
+    bits = ctypes.c_void_p()
+    hbm = gdi.CreateDIBSection(mem, ctypes.byref(bi), 0,
+                               ctypes.byref(bits), None, 0)
+    if not hbm:
+        u.DeleteDC(mem); u.ReleaseDC(0, screen)
+        raise RuntimeError('CreateDIBSection failed')
+    old = gdi.SelectObject(mem, hbm)
+    try:
+        ok = u.PrintWindow(hwnd, mem, flags)
+        if not ok:  # last resort: screen blit (needs the window unobstructed)
+            gdi.BitBlt(mem, 0, 0, w, h, screen, l, t, 0x00CC0020)
+        stride = ((w * 4 + 3) // 4) * 4
+        rows = []
+        for y in range(h):
+            src = ctypes.string_at(bits.value + y * stride, w * 4)
+            line = bytearray(w * 3)
+            line[0::3] = src[2::4]  # BGRA -> RGB
+            line[1::3] = src[1::4]
+            line[2::3] = src[0::4]
+            rows.append(b'\x00' + bytes(line))
+        return b''.join(rows)
+    finally:
+        gdi.SelectObject(mem, old)
+        gdi.DeleteObject(hbm)
+        gdi.DeleteDC(mem)
+        u.ReleaseDC(0, screen)
+
+def capture_window(hwnd, out='', flags=2):
+    """Capture a window even when covered by others; return file info."""
+    hwnd = int(hwnd)
+    if not u.IsWindow(hwnd):
+        raise RuntimeError(f'invalid window handle 0x{hwnd:x}')
+    rect = wintypes.RECT()
+    u.GetWindowRect(hwnd, ctypes.byref(rect))
+    box = (rect.left, rect.top, rect.right, rect.bottom)
+    w, h = box[2] - box[0], box[3] - box[1]
+    if w <= 0 or h <= 0:
+        raise RuntimeError('window is minimized or has zero size')
+    raw = _grab(hwnd, box, flags)
+    if not any(raw) and flags:  # PW_RENDERFULLCONTENT unsupported -> retry
+        raw = _grab(hwnd, box, 0)
+    png = _png_bytes(w, h, raw)
+    if out:
+        out = os.path.abspath(str(out))
+        parent = os.path.dirname(out)
+        if parent: os.makedirs(parent, exist_ok=True)
+        with open(out, 'wb') as f: f.write(png)
+    return {'file': out, 'width': w, 'height': h, 'bytes': len(png),
+            'blank': not any(raw), 'png': png}
+
+def shot(target='main', out='', hwnd=None, pid=None):
+    hwnd = hwnd or find_main()
+    pid = pid or _pid_of(hwnd)
+    ds = dialogs(hwnd=hwnd, pid=pid)
+    handles = []
+    if target == 'main':
+        handles = [hwnd]
+    elif target == 'dialog':
+        handles = [int(d['hwnd'], 16) for d in ds]
+    elif target == 'error':
+        handles = [int(d['hwnd'], 16) for d in ds if looks_like_error(d)] or [hwnd]
+    elif target == 'all':
+        handles = [hwnd] + [int(d['hwnd'], 16) for d in ds]
+    else:
+        try:
+            handles = [int(target, 16)]
+        except ValueError:
+            raise ValueError(f'unknown shot target {target!r}')
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    results = []
+    for i, h in enumerate(handles):
+        if not u.IsWindow(h): continue
+        path = out or f'cmstudio-{target}-{stamp}.png'
+        if len(handles) > 1:
+            root, ext = os.path.splitext(path)
+            path = f'{root}-{i+1}{ext or ".png"}'
+        info = capture_window(h, path)
+        info['hwnd'] = hex(h)
+        info['class'] = class_of(h)
+        results.append(info)
+    return results
+
+def _pid_of(hwnd):
+    p = wintypes.DWORD()
+    u.GetWindowThreadProcessId(hwnd, ctypes.byref(p))
+    return p.value
+
+def _find_child(parent, cls, text=None):
+    return u.FindWindowExA(parent, 0, cls.encode('latin1'),
+                           text.encode('gbk') if text else None)
+
+def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
+    """Open an ASM file fully in the background (no keyboard, no foreground).
+
+    Uses WM_COMMAND to show the modal Open dialog, WM_SETTEXT on its Edit
+    control, then WM_COMMAND(1, OpenButton) on the dialog. Verified on
+    CMStudio/Dais-CMStudio 2026-11-30.
+    """
+    hwnd = hwnd or find_main()
+    pid = _pid_of(hwnd)
+    # CMStudio's Delphi Open dialog rejects forward slashes ("文件名无效").
+    path = os.path.abspath(str(path)).replace('/', '\\')
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    # PostMessage, not SendMessageTimeout: the modal dialog starts its own
+    # message loop and a synchronous send would time out.
+    u.PostMessageW(hwnd, WM_COMMAND, CMD['open'], 0)
+    dlg = 0
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for h, cls, txt in find_window('#32770', pid):
+            if '打开' in txt:
+                dlg = h
+                break
+        if dlg: break
+        time.sleep(0.1)
+    if not dlg:
+        raise RuntimeError('Open dialog did not appear')
+
+    combo_ex = _find_child(dlg, 'ComboBoxEx32')
+    combo = _find_child(combo_ex, 'ComboBox') if combo_ex else 0
+    edit = _find_child(combo, 'Edit') if combo else 0
+    if not edit:
+        raise RuntimeError('Open dialog filename Edit not found')
+    if not u.SendMessageW(edit, WM_SETTEXT, 0, ctypes.c_wchar_p(path)):
+        raise RuntimeError('WM_SETTEXT to filename Edit failed')
+
+    btn = _find_child(dlg, 'Button', '打开(&O)')
+    if not btn:
+        # fallback: first Button whose text starts with 打开
+        CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        found = []
+        def cb(x, _):
+            if window_text(x).startswith('打开'):
+                found.append(x)
+            return True
+        u.EnumChildWindows(dlg, CB(cb), 0)
+        btn = found[0] if found else 0
+    if not btn:
+        raise RuntimeError('Open button not found')
+    u.SendMessageW(dlg, WM_COMMAND, 1, btn)
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not u.IsWindow(dlg):
+            return path
+        # Detect a nested message/error box (e.g. 文件名无效) and surface it.
+        for h, cls, txt in find_window('#32770', pid):
+            if h == dlg:
+                continue
+            d = next((x for x in dialogs(hwnd=hwnd)
+                      if int(x['hwnd'], 16) == h), None)
+            detail = d['detail'] if d else txt
+            if shot_on_error:
+                try:
+                    capture_window(h, shot_on_error)
+                except Exception as ex:
+                    detail += f' [screenshot failed: {ex}]'
+            u.PostMessageW(h, WM_CLOSE, 0, 0)   # close error box
+            u.PostMessageW(dlg, WM_CLOSE, 0, 0) # cancel file dialog
+            raise RuntimeError(f'Open failed: {detail or txt}')
+        time.sleep(0.1)
+    raise RuntimeError('Open dialog did not close after clicking Open')
+
+def do_steps(name, count, delay=0.0, hwnd=None, check_errors=False,
+             feedback_out=None):
+    hwnd = hwnd or find_main()
+    rows = []
+    for _ in range(count):
+        send(name, hwnd)
+        if delay: time.sleep(delay)
+        rows.append(status(hwnd))
+        if check_errors:
+            fb = feedback(hwnd)
+            if feedback_out is not None:
+                feedback_out.clear(); feedback_out.update(fb)
+            if fb['errors'] or fb['error_dialogs']:
+                break
+    return rows
+
+def print_rows(rows):
+    keys = list(rows[0]) if rows else []
+    print(' | '.join(f'{k:>5}' for k in keys))
+    for r in rows:
+        print(' | '.join(f'{str(r.get(k,"")):>5}' for k in keys))
+
+def dump_feedback(fb):
+    print(json.dumps(fb, ensure_ascii=False, indent=2))
+
+# ---- HTTP bridge ----
+def serve(port):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs
+    hwnd = find_main()
+    class H(BaseHTTPRequestHandler):
+        def _json(self, obj, code=200):
+            body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        def _png(self, data):
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            q = parse_qs(urlparse(self.path).query)
+            path = urlparse(self.path).path
+            try:
+                if path == '/status':
+                    self._json({'ok': True, 'registers': status(hwnd),
+                                'dialogs': [d['detail'] for d in dialogs(hwnd=hwnd)]})
+                elif path == '/messages':
+                    msgs = messages(hwnd)
+                    self._json({'ok': True, 'messages': msgs,
+                                'errors': error_lines(msgs)})
+                elif path == '/feedback':
+                    self._json({'ok': True,
+                                'feedback': feedback(hwnd,
+                                    dismiss=q.get('dismiss', ['0'])[0] == '1')})
+                elif path == '/dismiss':
+                    self._json({'ok': True,
+                                'closed': dismiss_dialogs(hwnd=hwnd,
+                                    errors_only=q.get('errors_only', ['1'])[0] == '1')})
+                elif path in ('/shot', '/shot.png'):
+                    results = shot(q.get('target', ['main'])[0],
+                                   q.get('path', [''])[0], hwnd=hwnd)
+                    if path == '/shot.png' or not q.get('path'):
+                        self._png(results[0]['png'])
+                    else:
+                        self._json({'ok': True, 'shots':
+                            [{k: v for k, v in s.items() if k != 'png'}
+                             for s in results]})
+                elif path == '/open':
+                    target = q.get('path', [''])[0]
+                    if not target:
+                        raise ValueError('missing path')
+                    opened = open_file(target, hwnd,
+                        shot_on_error=q.get('shot_on_error', [''])[0])
+                    self._json({'ok': True, 'opened': opened,
+                                'feedback': feedback(hwnd)})
+                elif path.startswith('/cmd/'):
+                    name = path[5:]
+                    n = int(q.get('n', ['1'])[0])
+                    delay = float(q.get('delay', ['0'])[0])
+                    check = q.get('check_errors', ['0'])[0] == '1'
+                    fb = {}
+                    rows = do_steps(name, n, delay, hwnd, check, fb)
+                    self._json({'ok': True, 'command': name, 'steps': rows,
+                                'feedback': fb if check else
+                                    {'errors': [], 'error_dialogs': []}})
+                elif path == '/trace':
+                    name = q.get('cmd', ['ustep'])[0]
+                    n = int(q.get('n', ['40'])[0])
+                    delay = float(q.get('delay', ['0.05'])[0])
+                    check = q.get('check_errors', ['0'])[0] == '1'
+                    fb = {}
+                    rows = do_steps(name, n, delay, hwnd, check, fb)
+                    self._json({'ok': True, 'trace': rows, 'feedback': fb})
+                elif path == '/commands':
+                    self._json({'ok': True, 'commands': CMD})
+                else:
+                    self._json({'ok': False, 'error': 'not found'}, 404)
+            except Exception as ex:
+                self._json({'ok': False, 'error': str(ex)}, 500)
+        def log_message(self, *a): pass
+    srv = ThreadingHTTPServer(('127.0.0.1', port), H)
+    print(f'CMStudio HTTP bridge on http://127.0.0.1:{port} (Ctrl+C to stop)')
+    print('GET /status | /messages | /feedback | /dismiss | /shot.png?target=main')
+    print('GET /open?path=... | /cmd/ustep?n=1 | /trace?cmd=ustep&n=40&delay=0.05')
+    srv.serve_forever()
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('action', choices=list(CMD) + ['status', 'trace', 'serve',
+                    'messages', 'feedback', 'dismiss', 'shot'])
+    ap.add_argument('count', nargs='?', type=int, default=1)
+    ap.add_argument('--cmd', default='ustep')
+    ap.add_argument('--steps', type=int, default=40)
+    ap.add_argument('--delay', type=float, default=0.05)
+    ap.add_argument('--out', default='')
+    ap.add_argument('--port', type=int, default=8765)
+    ap.add_argument('--file', default='', help='path for the open action')
+    ap.add_argument('--target', default='main',
+                    help='shot target: main|dialog|error|all|<hwnd hex>')
+    ap.add_argument('--dismiss', action='store_true',
+                    help='close error pop-ups after reading feedback')
+    ap.add_argument('--check-errors', action='store_true',
+                    help='stop a trace when CMStudio reports an error')
+    ap.add_argument('--shot-on-error', default='',
+                    help='save an error pop-up screenshot when open fails')
+    a = ap.parse_args()
+    if a.action == 'serve': return serve(a.port)
+    hwnd = find_main()
+    if a.action == 'open':
+        if not a.file:
+            raise SystemExit('open requires --file <path>')
+        path = open_file(a.file, hwnd, shot_on_error=a.shot_on_error)
+        print('opened', path)
+        dump_feedback(feedback(hwnd))
+        return
+    if a.action == 'status':
+        print(json.dumps(status(hwnd), ensure_ascii=False, indent=2)); return
+    if a.action == 'messages':
+        msgs = messages(hwnd)
+        dump_feedback({'messages': msgs,
+                       'errors': error_lines(msgs)})
+        return
+    if a.action == 'feedback':
+        dump_feedback(feedback(hwnd, dismiss=a.dismiss)); return
+    if a.action == 'dismiss':
+        print(json.dumps(dismiss_dialogs(hwnd=hwnd, errors_only=True),
+                         ensure_ascii=False)); return
+    if a.action == 'shot':
+        results = shot(a.target, a.out, hwnd=hwnd)
+        for r in results:
+            r.pop('png', None)  # binary PNG is only for the HTTP bridge
+        dump_feedback(results)
+        return
+    n = a.steps if a.action == 'trace' else a.count
+    name = a.cmd if a.action == 'trace' else a.action
+    fb = {}
+    rows = do_steps(name, n, a.delay, hwnd, a.check_errors, fb)
+    print_rows(rows)
+    if a.check_errors:
+        dump_feedback(fb)
+    if a.out:
+        with open(a.out, 'w', newline='', encoding='utf-8') as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader(); w.writerows(rows)
+        print('saved', a.out)
+
+if __name__ == '__main__':
+    main()
