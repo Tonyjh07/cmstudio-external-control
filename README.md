@@ -90,6 +90,11 @@ python tools/cmstudio_ctl.py serve --port 8765
 4. 文件对话框路径必须 Windows 反斜杠，正斜杠报「文件名无效」。
 5. `.ASM`/`.IS` 为 GBK 文本；Windows 文件对话框的 shell 错误正文读不到，
    用截图兜底。
+6. `#LOAD "xxx.IS"` 按**源文件所在目录**解析（不是工作目录）。ASM 放在别处会报
+   「用当前的指令系统/微程序无法进行汇编」——把 IS 一起放过去，或先把 ASM 暂存到
+   `CMX16`（`examples/demo_auto_run.py` 就是这么做的）。
+7. `.ASM` 若存成 UTF-8，CMStudio 编辑器里的中文注释会乱码（它按 GBK 读），
+   写文件时要用 GBK。
 
 ## 踩坑清单（按现象 → 原因 → 处理）
 
@@ -101,6 +106,8 @@ python tools/cmstudio_ctl.py serve --port 8765
 | 全速运行「停不下来」 | CMStudio 无自动停机（HALT 除外），必须人工/程序暂停 | 运行后等 `wait_seconds` 再发 `pause`；`cm_run_program` 已内置 |
 | 运行中「打开」菜单没反应 | 模态文件对话框需要消息泵，运行循环占用主线程 | 打开前先 `pause`（`_ensure_paused`） |
 | 汇编后行为仍是旧程序 | CMStudio 缓存当前 `.IS`/工程 | 重新 `open` 或重启；改完 `.IS` 必须重新装载 |
+| 汇编报「用当前的指令系统/微程序无法进行汇编」 | `#LOAD "xxx.IS"` 按**源文件目录**解析，ASM 不在 `CMX16` 时找不到 IS | 把 IS 放到 ASM 同目录，或先把 ASM 暂存到 `CMX16` 再打开 |
+| 汇编报 `unrecognized instruction` 且注释是乱码 | ASM 存成了 UTF-8，CMStudio 按 GBK 读 | 源文件保存为 GBK |
 
 ### B. Delphi 对话框（最坑的一类）
 
@@ -161,6 +168,35 @@ MCP 对应工具：`cm_get_mode` / `cm_set_mode` / `cm_set_offline` / `cm_ensure
 返回的 `mode_check` 里说明改了什么。
 
 > 注意：切换方式字会重新加载工作方式，可能复位现场；切换后请重新 `load` 再运行。
+
+## 示例：全自动跑一段程序（约 15 秒）
+
+`examples/demo_auto_run.py` 是一份可直接运行的完整示例，全程后台消息，
+不抢前台、不模拟键盘：
+
+```bash
+python examples/demo_auto_run.py                     # 默认跑 examples/demo.ASM
+python examples/demo_auto_run.py --run-seconds 5 --show
+python examples/demo_auto_run.py --with-error-demo   # 额外演示报错读取
+```
+
+它按顺序演示：
+
+| 步骤 | 调用的函数 | 说明 |
+|---|---|---|
+| 1 | `find_main()` + 自动启动 | CMStudio 没开就以 `CMX16` 为工作目录拉起 |
+| 2 | `read_config()` / `read_comm()` / `ensure_mode()` | 确保微程序控制 + 在线 + 软件脱机模拟 |
+| 3 | `open_file()` | 后台打开 ASM（暂存到 CMX16，见下方坑 6） |
+| 4 | `send('load')` + `feedback()` | 汇编装载并读「信息」面板错误明细 |
+| 5 | `send('tick'/'ustep'/'pstep')` + `status()` | **按钮连点**：单拍 ×3 → 微单步 ×3 → 单步 ×3，每次回读寄存器 |
+| 6 | `PostMessage(run)` → 等待 → `send('pause')` | 全速运行 4s 后自动暂停并打印全部寄存器 |
+| 7 | `capture_window()` | PrintWindow 截图存 `examples/output/demo-main.png` |
+| 8 | `feedback()` + `dismiss_dialogs()` | 可选：装载错误程序，读回「行号…」明细后恢复 |
+
+实测总耗时 13.3s（默认参数），加 `--with-error-demo` 约 20s。
+
+`examples/demo.ASM` 用 MXJ2 基础指令，功能是 `R0 = IOL + [0260h]`（= IOL 低字节 + 55h），
+结果存 `0261h` 并输出到 IOH。文件为 **GBK 编码**（CMStudio 只认 GBK，UTF-8 中文注释会乱码）。
 
 ## 环境要求
 
