@@ -31,6 +31,10 @@ Usage:
   python cmstudio_ctl.py dismiss           # 只关闭报错弹窗（不动主窗口）
   python cmstudio_ctl.py shot --target main --out shot.png
   python cmstudio_ctl.py shot --target error --out err.png
+  python cmstudio_ctl.py mode                      # 读工作方式/通信方式
+  python cmstudio_ctl.py setmode --set "方式字=微程序控制"
+  python cmstudio_ctl.py offline                   # 软件脱机模拟
+  python cmstudio_ctl.py ensure-mode               # 微控+在线+脱机
   python cmstudio_ctl.py serve --port 8765
 """
 import argparse, ctypes, csv, json, os, re, struct, sys, time, zlib
@@ -119,11 +123,18 @@ def class_of(h):
     u.GetClassNameA(h, b, 256)
     return b.value.decode('latin1', 'replace')
 
-def find_main():
+def find_main(restore=True):
     wins = find_window('Dais-CMStudio')
-    if not wins:
-        raise RuntimeError('CMStudio main window not found; start CMStudio first')
-    return wins[0][0]
+    if wins:
+        return wins[0][0]
+    if restore:
+        # 主窗体可能被隐藏（关闭最后一个对话框后偶发）；显示出来再返回。
+        for h, cls, txt in find_window('Dais-CMStudio', visible=False):
+            u.ShowWindow(h, 5)   # SW_SHOW
+            time.sleep(0.2)
+            if u.IsWindowVisible(h):
+                return h
+    raise RuntimeError('CMStudio main window not found; start CMStudio first')
 
 def status(hwnd=None):
     hwnd = hwnd or find_main()
@@ -155,6 +166,203 @@ def send(cmd, hwnd=None, timeout_ms=3000):
         extra = f"; feedback: {' | '.join(bits)}" if bits else ''
         raise RuntimeError(f'WM_COMMAND 0x{cmd:04X} timed out{extra}')
     return r.value
+
+# ---- 工作方式 / 通信方式（脱机模拟 vs 微控）----
+# 「设置工作方式」是 Delphi 窗体 TdlgConfigBox（不是标准 #32770），
+# 单选钮类是 TGroupButton，**不响应 BM_CLICK**，必须发鼠标按下/抬起消息。
+CONFIG_FORM = 'TdlgConfigBox'
+COMM_FORM = 'TdlgCommBox'
+
+def _form(classname, hwnd=None, timeout=6.0):
+    """等待指定类名的可见顶层窗体（对话框）。"""
+    hwnd = hwnd or find_main()
+    pid = _pid_of(hwnd)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for h, cls, txt in find_window(pid=pid):
+            if cls == classname:
+                return h
+        time.sleep(0.1)
+    return 0
+
+def _children(parent):
+    out = []
+    CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(x, _):
+        out.append((x, class_of(x), control_text(x)))
+        return True
+    u.EnumChildWindows(parent, CB(cb), 0)
+    return out
+
+def click_control(h, settle=0.15):
+    """点击 Delphi 自绘按钮/单选钮：BM_CLICK 无效，改发鼠标消息。"""
+    r = wintypes.RECT()
+    u.GetClientRect(h, ctypes.byref(r))
+    x, y = (r.right - r.left) // 2, (r.bottom - r.top) // 2
+    lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    u.SendMessageW(h, 0x0201, 1, lp)      # WM_LBUTTONDOWN
+    time.sleep(0.05)
+    u.SendMessageW(h, 0x0202, 0, lp)      # WM_LBUTTONUP
+    time.sleep(settle)
+
+def _checked(h):
+    return bool(u.SendMessageW(h, 0x00F2, 0, 0))  # BM_GETCHECK
+
+def _close_form(h, timeout=6.0):
+    """Delphi 对话框关闭只是隐藏，句柄仍有效——必须按可见性判断。"""
+    if not h or not u.IsWindowVisible(h): return True
+    u.PostMessageW(h, WM_CLOSE, 0, 0)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not u.IsWindowVisible(h): return True
+        time.sleep(0.1)
+    return not u.IsWindowVisible(h)
+
+def _open_form(cmd, classname, hwnd=None, timeout=8.0):
+    """模态窗体必须用 PostMessage 打开，否则 SendMessageTimeout 会超时。"""
+    hwnd = hwnd or find_main()
+    old = _form(classname, hwnd, 0.3)
+    if old: _close_form(old)
+    u.PostMessageW(hwnd, WM_COMMAND, CMD[cmd], 0)
+    h = _form(classname, hwnd, timeout)
+    if not h:
+        raise RuntimeError(f'{classname} did not appear')
+    return h
+
+def read_config(hwnd=None):
+    """读取「设置工作方式」当前选择：{分组名: {选项: 是否选中}}。"""
+    h = _open_form('config', CONFIG_FORM, hwnd)
+    try:
+        items = _children(h)
+        groups = {}
+        cur = None
+        for x, cls, txt in items:
+            if cls == 'TRadioGroup':
+                cur = txt
+                groups[cur] = {}
+            elif cls == 'TGroupButton' and cur:
+                groups[cur][txt] = _checked(x)
+        return groups
+    finally:
+        _close_form(h)
+
+def set_config(options, apply=True, hwnd=None):
+    """按 {分组名: 选项文本} 切换「设置工作方式」；apply=False 只预览不保存。
+
+    返回 {'applied':..., 'changed':{分组:(旧,新)}, 'groups':...}
+    """
+    h = _open_form('config', CONFIG_FORM, hwnd)
+    try:
+        items = _children(h)
+        groups, cur = {}, None
+        for x, cls, txt in items:
+            if cls == 'TRadioGroup':
+                cur = txt
+                groups.setdefault(cur, {})
+            elif cls == 'TGroupButton' and cur:
+                groups[cur][txt] = (x, _checked(x))
+        changed = {}
+        for group, want in options.items():
+            if group not in groups:
+                raise KeyError(f'no group {group!r}; have {list(groups)}')
+            if want not in groups[group]:
+                raise KeyError(f'no option {want!r} in {group!r}; '
+                               f'have {list(groups[group])}')
+            old = next((k for k, (_, ck) in groups[group].items() if ck), None)
+            click_control(groups[group][want][0])
+            if not _checked(groups[group][want][0]):
+                raise RuntimeError(f'click on {want!r} did not take effect')
+            if old != want:
+                changed[group] = [old, want]
+        if apply:
+            ok_btn = next((x for x, cls, txt in _children(h)
+                           if txt.startswith('确定')), 0)
+            if not ok_btn:
+                raise RuntimeError('确定 button not found')
+            click_control(ok_btn, settle=0.4)
+            deadline = time.time() + 10
+            while time.time() < deadline and u.IsWindowVisible(h):
+                time.sleep(0.1)
+            if u.IsWindowVisible(h):
+                _close_form(h)
+                raise RuntimeError('设置工作方式 did not close after 确定')
+        else:
+            _close_form(h)
+        return {'applied': apply, 'changed': changed,
+                'groups': {g: {k: v[1] for k, v in d.items()}
+                           for g, d in groups.items()}}
+    finally:
+        if h and u.IsWindowVisible(h):
+            _close_form(h)
+
+def read_comm(hwnd=None):
+    """读取「搜索通信端口」：当前模拟/联机状态与复位方式。"""
+    h = _open_form('comm', COMM_FORM, hwnd)
+    try:
+        out = {'options': {}, 'status': ''}
+        cur = None
+        for x, cls, txt in _children(h):
+            if cls == 'TRadioGroup':
+                cur = txt
+                out['options'].setdefault(cur, {})
+            elif cls == 'TGroupButton' and cur:
+                out['options'][cur][txt] = _checked(x)
+            elif cls == 'TPanel' and txt:
+                out['status'] = txt
+        return out
+    finally:
+        _close_form(h)
+
+def set_offline(hwnd=None):
+    """切换为「软件脱机模拟」（无硬件也能跑）。"""
+    h = _open_form('comm', COMM_FORM, hwnd)
+    try:
+        radio = next((x for x, cls, txt in _children(h)
+                      if '软件脱机模拟' in txt), 0)
+        if not radio:
+            raise RuntimeError('软件脱机模拟 radio not found')
+        if not _checked(radio):
+            click_control(radio)
+        ok_btn = next((x for x, cls, txt in _children(h)
+                       if txt.startswith('确定')), 0)
+        if not ok_btn:
+            raise RuntimeError('确定 button not found')
+        click_control(ok_btn, settle=0.4)
+        deadline = time.time() + 10
+        while time.time() < deadline and u.IsWindowVisible(h):
+            time.sleep(0.1)
+        return {'ok': not u.IsWindowVisible(h), 'mode': '软件脱机模拟'}
+    finally:
+        if h and u.IsWindowVisible(h):
+            _close_form(h)
+
+def ensure_mode(micro=True, hwnd=None, verbose=False):
+    """确保处于课程设计所需模式：微程序控制(微控) + 在线 + 软件脱机模拟。
+
+    只在不匹配时才点选，返回实际改动；已符合时 changed 为空。
+    """
+    want = {}
+    if micro:
+        want['方式字'] = '微程序控制'
+        want['连接方式'] = '在线'
+    out = {'config': None, 'comm': None, 'changed': {}}
+    cur = read_config(hwnd)
+    if any(next((k for k, v in cur.get(g, {}).items() if v), None) != v
+           for g, v in want.items()):
+        res = set_config(want, apply=True, hwnd=hwnd)
+        out['config'] = 'changed'
+        out['changed'].update(res['changed'])
+        time.sleep(0.5)
+    else:
+        out['config'] = 'already'
+    comm = read_comm(hwnd)
+    if '脱机' not in comm.get('status', ''):
+        out['comm'] = 'changed'
+        out['changed']['通信端口'] = ['?', '软件脱机模拟']
+        set_offline(hwnd)
+    else:
+        out['comm'] = 'already'
+    return out
 
 # ---- Feedback: 信息面板 + 弹窗 ----
 def find_info_list(hwnd=None):
@@ -573,7 +781,8 @@ def serve(port):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('action', choices=list(CMD) + ['status', 'trace', 'serve',
-                    'messages', 'feedback', 'dismiss', 'shot'])
+                    'messages', 'feedback', 'dismiss', 'shot',
+                    'mode', 'setmode', 'offline', 'ensure-mode'])
     ap.add_argument('count', nargs='?', type=int, default=1)
     ap.add_argument('--cmd', default='ustep')
     ap.add_argument('--steps', type=int, default=40)
@@ -589,9 +798,29 @@ def main():
                     help='stop a trace when CMStudio reports an error')
     ap.add_argument('--shot-on-error', default='',
                     help='save an error pop-up screenshot when open fails')
+    ap.add_argument('--set', action='append', default=[], metavar='分组=选项',
+                    help='setmode 用，可重复，如 --set "方式字=微程序控制"')
     a = ap.parse_args()
     if a.action == 'serve': return serve(a.port)
     hwnd = find_main()
+    if a.action == 'mode':
+        dump_feedback({'config': read_config(hwnd), 'comm': read_comm(hwnd)})
+        return
+    if a.action == 'setmode':
+        opts = {}
+        for kv in a.set:
+            if '=' not in kv:
+                raise SystemExit(f'bad --set {kv!r}, want 分组=选项')
+            k, v = kv.split('=', 1)
+            opts[k.strip()] = v.strip()
+        if not opts:
+            raise SystemExit('setmode requires at least one --set')
+        dump_feedback(set_config(opts, apply=True, hwnd=hwnd))
+        return
+    if a.action == 'offline':
+        dump_feedback(set_offline(hwnd)); return
+    if a.action == 'ensure-mode':
+        dump_feedback(ensure_mode(hwnd=hwnd)); return
     if a.action == 'open':
         if not a.file:
             raise SystemExit('open requires --file <path>')

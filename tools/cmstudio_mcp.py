@@ -24,6 +24,7 @@ Design (documented in 08-CMStudio外部控制方案.md 第10节):
     cm_dialogs          列出弹窗（含文本）
     cm_dismiss          关闭报错弹窗
     cm_list_commands    已知命令 ID 表
+    cm_get_mode/cm_set_mode/cm_set_offline/cm_ensure_mode  模拟/微控模式读取与切换
 """
 import base64, json, os, sys, time, subprocess
 
@@ -88,6 +89,10 @@ def t_run_program(args):
         raise FileNotFoundError(path)
     hwnd = ensure_cmstudio()
     _ensure_paused(hwnd)
+    mode = None
+    if args.get('ensure_mode', True):
+        # 课程设计要求「微控（微程序控制）+ 脱机模拟」；不匹配时才切换。
+        mode = ctl.ensure_mode(micro=True, hwnd=hwnd)
     ctl.open_file(path, hwnd)
     ctl.send('load', hwnd)
     fb = ctl.feedback(hwnd)
@@ -104,9 +109,9 @@ def t_run_program(args):
     ctl.send('pause', hwnd)
     regs = ctl.status(hwnd)
     fb = ctl.feedback(hwnd, dismiss=args.get('dismiss_errors', True))
-    io_out = regs.get('IO', '')
     return {'ok': True, 'registers': regs,
             'summary': _reg_text(regs),
+            'mode_check': mode,
             'messages': fb['messages'][-20:],
             'errors': fb['errors'],
             'error_dialogs': [d['detail'] for d in fb['error_dialogs']]}
@@ -171,6 +176,30 @@ def t_read_state(args):
     return {'registers': regs, 'summary': _reg_text(regs),
             'messages': fb['messages'], 'errors': fb['errors'],
             'dialogs': [d['detail'] for d in fb['dialogs']]}
+
+def t_get_mode(args):
+    hwnd = ensure_cmstudio()
+    cfg = ctl.read_config(hwnd)
+    comm = ctl.read_comm(hwnd)
+    picked = {g: [k for k, v in d.items() if v] for g, d in cfg.items()}
+    return {'mode': picked, 'config': cfg, 'comm': comm,
+            'is_micro': '微程序控制' in picked.get('方式字', []),
+            'is_offline': '脱机' in comm.get('status', '')}
+
+def t_set_mode(args):
+    hwnd = ensure_cmstudio()
+    options = args.get('options') or {}
+    if not options:
+        raise ValueError('options 不能为空，例如 {"方式字":"微程序控制"}')
+    return ctl.set_config(options, apply=args.get('apply', True), hwnd=hwnd)
+
+def t_set_offline(args):
+    hwnd = ensure_cmstudio()
+    return ctl.set_offline(hwnd)
+
+def t_ensure_mode(args):
+    hwnd = ensure_cmstudio()
+    return ctl.ensure_mode(micro=args.get('micro', True), hwnd=hwnd)
 
 # ---------------------------------------------------------------- 底层工具
 
@@ -250,6 +279,8 @@ TOOLS = [
      {'type': 'object', 'properties': {
          'asm_path': {'type': 'string', 'description': 'ASM 文件绝对路径'},
          'wait_seconds': {'type': 'number', 'description': '运行等待秒数，默认 1.5'},
+         'ensure_mode': {'type': 'boolean',
+                         'description': '是否自动校验并切换到「微程序控制+脱机模拟」，默认 true'},
          'dismiss_errors': {'type': 'boolean', 'description': '是否关闭报错弹窗，默认 true'}},
       'required': ['asm_path']}),
     ('cm_check_asm', '只汇编查错：打开并汇编 ASM，返回错误行明细，不运行。',
@@ -271,6 +302,18 @@ TOOLS = [
     ('cm_read_state', '纯只读状态：寄存器 + 信息面板全部文本 + 弹窗文本。',
      {'type': 'object', 'properties': {
          'dismiss_errors': {'type': 'boolean', 'default': False}}}),
+    ('cm_get_mode', '读取当前工作方式（方式字/连接方式/产品型号/模型机）与通信方式（脱机模拟/硬件联机）。',
+     {'type': 'object', 'properties': {}}),
+    ('cm_set_mode', '设置工作方式。示例 {"方式字":"微程序控制","连接方式":"在线"}；apply=false 只预览。',
+     {'type': 'object', 'properties': {
+         'options': {'type': 'object', 'description': '分组名 -> 选项文本'},
+         'apply': {'type': 'boolean', 'default': True}},
+      'required': ['options']}),
+    ('cm_set_offline', '切换为「软件脱机模拟」（无实验箱也能运行）。',
+     {'type': 'object', 'properties': {}}),
+    ('cm_ensure_mode', '一键确保课程设计所需模式：微程序控制(微控) + 在线 + 软件脱机模拟；已符合则不改动。',
+     {'type': 'object', 'properties': {
+         'micro': {'type': 'boolean', 'default': True}}}),
     # ---- 底层 ----
     ('cm_open_file', '后台打开 ASM 文件（不弹前台对话框）。',
      {'type': 'object', 'properties': {'asm_path': {'type': 'string'}},
@@ -309,6 +352,10 @@ HANDLERS = {
     'cm_trace': t_trace,
     'cm_screenshot': t_screenshot,
     'cm_read_state': t_read_state,
+    'cm_get_mode': t_get_mode,
+    'cm_set_mode': t_set_mode,
+    'cm_set_offline': t_set_offline,
+    'cm_ensure_mode': t_ensure_mode,
     'cm_open_file': t_open_file,
     'cm_load': t_load,
     'cm_load_is': t_simple('load_is'),

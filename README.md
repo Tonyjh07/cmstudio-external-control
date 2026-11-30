@@ -25,7 +25,7 @@ CMStudio（Dais-CMX16+ 计算机组成原理实验模拟器）的**外部自动�
 ```
 tools/
   cmstudio_ctl.py      CLI/HTTP 控制器（核心，零第三方依赖）
-  cmstudio_mcp.py      MCP 服务器封装（stdio，协议 2024-11-05，17 个工具）
+  cmstudio_mcp.py      MCP 服务器封装（stdio，协议 2024-11-05，21 个工具）
   win_enum.py          窗口/控件枚举
   win_menu_info.py     菜单命令 ID 解析
   win_toolbar.py       工具栏解析
@@ -78,7 +78,7 @@ python tools/cmstudio_ctl.py serve --port 8765
 
 | 层级 | 工具 |
 |---|---|
-| 高级 | `cm_run_program`（一键：打开→汇编→复位→运行→自动暂停→回读寄存器）、`cm_check_asm`、`cm_trace`、`cm_screenshot`（返回图片）、`cm_read_state` |
+| 高级 | `cm_run_program`（一键：校验模式→打开→汇编→复位→运行→自动暂停→回读寄存器）、`cm_check_asm`、`cm_trace`、`cm_screenshot`（返回图片）、`cm_read_state`、`cm_get_mode`、`cm_set_mode`、`cm_set_offline`、`cm_ensure_mode` |
 | 底层 | `cm_open_file` `cm_load` `cm_load_is` `cm_reset` `cm_run` `cm_pause` `cm_step` `cm_send_command` `cm_messages` `cm_dialogs` `cm_dismiss` `cm_list_commands` |
 
 ## 已知坑（务必读）
@@ -90,6 +90,77 @@ python tools/cmstudio_ctl.py serve --port 8765
 4. 文件对话框路径必须 Windows 反斜杠，正斜杠报「文件名无效」。
 5. `.ASM`/`.IS` 为 GBK 文本；Windows 文件对话框的 shell 错误正文读不到，
    用截图兜底。
+
+## 踩坑清单（按现象 → 原因 → 处理）
+
+### A. 运行与控制
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `WM_COMMAND 0x0023 timed out` | `run` 进入全速运行循环，主线程不再泵消息，同步发送永远等不到返回 | 对 `run` 用 `PostMessageW`，其余命令才用 `SendMessageTimeoutW` |
+| 全速运行「停不下来」 | CMStudio 无自动停机（HALT 除外），必须人工/程序暂停 | 运行后等 `wait_seconds` 再发 `pause`；`cm_run_program` 已内置 |
+| 运行中「打开」菜单没反应 | 模态文件对话框需要消息泵，运行循环占用主线程 | 打开前先 `pause`（`_ensure_paused`） |
+| 汇编后行为仍是旧程序 | CMStudio 缓存当前 `.IS`/工程 | 重新 `open` 或重启；改完 `.IS` 必须重新装载 |
+
+### B. Delphi 对话框（最坑的一类）
+
+这些坑在 `TdlgConfigBox`（设置工作方式）/ `TdlgCommBox`（搜索通信端口）上全部实测：
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 按 `#32770` 找不到设置对话框 | Delphi 窗体类名就是 `TdlgConfigBox` / `TdlgCommBox`，不是标准对话框类 | 按真实类名枚举同 PID 顶层窗口 |
+| 能读到控件但 `BM_CLICK` 无效 | 控件是 Delphi 自绘的 `TGroupButton`，不处理 `BM_CLICK` | 发 `WM_LBUTTONDOWN` + `WM_LBUTTONUP`，坐标取控件客户区中心 |
+| 点「确定/取消」没反应，窗口也不关 | 父对话框被上层模态框压住时会 `enabled=0`；必须先关子框 | 用 `IsWindowEnabled` 判断，先关最上层弹窗 |
+| 明明关了对话框，`IsWindow` 仍为真 | Delphi 复用窗体，关闭只是 `ShowWindow(SW_HIDE)` | 一律用 `IsWindowVisible` 判断开关，不能用 `IsWindow` |
+| 弹出 `Cannot make a visible window modal.` | 已有一个模态框打开时又去开另一个 | 开新框前先关掉现有框（`_form` 先清理） |
+| 关掉最后一个对话框后主窗口消失 | 主窗体被隐藏（偶发），进程仍在 | `find_main` 自动 `ShowWindow(SW_SHOW)` 恢复 |
+| 用 `FindWindowEx` 按中文文本找不到按钮 | 文本匹配对自绘按钮不可靠 | 枚举子控件后在 Python 侧按文本包含匹配 |
+
+### C. 模式（模拟 / 微控）
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 程序能汇编但不按微程序跑 | 方式字不是「微程序控制」 | `ensure_mode` / `cm_ensure_mode` 自动切到微程序控制 |
+| 提示联机失败/需要实验箱 | 通信方式是「硬件联机调试」 | 切「软件脱机模拟」（无硬件也能跑） |
+| 「通信端口」单选组两个都没选中，但状态显示脱机 | 脱机时该组不置选中，只用 `TPanel` 状态文本表达 | 以状态面板文本含「脱机」判断，不要看单选状态 |
+
+### D. 读取与截图
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 把「语法错误: 0」当成错误 | 它是成功计数，不是报错 | `is_error_line` 对计数 0 直接排除；N>0 时再补「行号…」明细 |
+| 文件对话框报错读不到正文 | shell 错误框只有「确定」按钮，文本不可读 | `shot --target error` 截图兜底 |
+| `BitBlt` 截到黑屏/被遮挡内容 | 屏幕拷贝受遮挡影响 | 用 `PrintWindow`（`PW_RENDERFULLCONTENT`），失败再退回 `BitBlt` |
+
+## 模拟与微控模式（本课程设计的要求）
+
+课程设计模型机要求 **「微控（微程序控制）+ 在线 + 软件脱机模拟」**：
+
+- 连接方式 = **在线**（控制器与部件已建立主从控制关系，不需要搭接）
+- 方式字 = **微程序控制**（由微程序存储器 CM 产生 24 位微控制位，而不是手动开关/组合逻辑）
+- 通信端口 = **软件脱机模拟**（不用实验箱）
+
+读取与切换：
+
+```bash
+# 读取当前模式（方式字/连接方式/产品型号/模型机结构 + 通信状态）
+python tools/cmstudio_ctl.py mode
+
+# 切到微程序控制（其余分组保持不变）
+python tools/cmstudio_ctl.py setmode --set "方式字=微程序控制" --set "连接方式=在线"
+
+# 切到软件脱机模拟
+python tools/cmstudio_ctl.py offline
+
+# 一键确保：微控 + 在线 + 脱机（已符合则不动）
+python tools/cmstudio_ctl.py ensure-mode
+```
+
+MCP 对应工具：`cm_get_mode` / `cm_set_mode` / `cm_set_offline` / `cm_ensure_mode`；
+`cm_run_program` 默认带 `ensure_mode=true`，运行前自动校验，不匹配才切换，并在
+返回的 `mode_check` 里说明改了什么。
+
+> 注意：切换方式字会重新加载工作方式，可能复位现场；切换后请重新 `load` 再运行。
 
 ## 环境要求
 
