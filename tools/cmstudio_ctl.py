@@ -491,9 +491,59 @@ def _png_bytes(w, h, raw):
             + _png_chunk(b'IDAT', zlib.compress(raw, 6))
             + _png_chunk(b'IEND', b''))
 
-def _grab(hwnd, box, flags):
+def render_scale(hwnd):
+    """PrintWindow 对 DPI-unaware 窗口只按 96dpi 逻辑像素作画。
+
+    CMStudio 是 DPI-unaware 程序：在 125% 缩放下，窗口的物理矩形是 1024x731，
+    但它内部 GDI 表面只有 819x585（=1024/1.25），DWM 再把它拉伸显示。
+    PrintWindow 抓到的永远是这层 819x585 的表面，若按物理矩形开缓冲区，
+    右侧与底部就留下大片黑边（内容锚定在左上角）。
+    这里返回该窗口需要缩放的比例（1.0 表示按物理像素渲染，无需折算）。
+    """
+    try:
+        win_dpi = u.GetDpiForWindow(int(hwnd))
+    except Exception:
+        win_dpi = 96
+    if win_dpi and win_dpi != 96:      # 窗口自身 DPI 感知，按物理像素渲染
+        return 1.0
+    dc = u.GetDC(0)
+    try:
+        sys_dpi = gdi.GetDeviceCaps(dc, 88) or 96   # LOGPIXELSX
+    finally:
+        u.ReleaseDC(0, dc)
+    return max(1.0, sys_dpi / 96.0)
+
+def _trim_padding(w, h, raw):
+    """去掉右侧/底部纯黑补边（PrintWindow 内容不足缓冲区时的保险）。"""
+    stride = w * 3 + 1
+
+    def row_black(y):
+        return raw[y * stride + 1:(y + 1) * stride].count(0) == w * 3
+
+    def col_black(x):
+        for y in range(0, h, 4):
+            i = y * stride + 1 + x * 3
+            if raw[i] or raw[i + 1] or raw[i + 2]:
+                return False
+        return True
+
+    nh, nw = h, w
+    while nh > 1 and row_black(nh - 1):
+        nh -= 1
+    while nw > 1 and col_black(nw - 1):
+        nw -= 1
+    if (nw, nh) == (w, h) or w - nw < 4 or h - nh < 4:
+        return w, h, raw
+    out = bytearray()
+    for y in range(nh):
+        out += raw[y * stride:(y * stride) + 1 + nw * 3]
+    return nw, nh, bytes(out)
+
+def _grab(hwnd, box, flags, size=None):
     l, t, r, b = box
     w, h = r - l, b - t
+    if size:
+        w, h = int(size[0]), int(size[1])
     screen = u.GetDC(0)
     mem = gdi.CreateCompatibleDC(screen)
     if not mem:
@@ -513,7 +563,7 @@ def _grab(hwnd, box, flags):
     try:
         ok = u.PrintWindow(hwnd, mem, flags)
         if not ok:  # last resort: screen blit (needs the window unobstructed)
-            gdi.BitBlt(mem, 0, 0, w, h, screen, l, t, 0x00CC0020)
+            gdi.BitBlt(mem, 0, 0, min(w, r - l), min(h, b - t), screen, l, t, 0x00CC0020)
         stride = ((w * 4 + 3) // 4) * 4
         rows = []
         for y in range(h):
@@ -541,16 +591,22 @@ def capture_window(hwnd, out='', flags=2):
     w, h = box[2] - box[0], box[3] - box[1]
     if w <= 0 or h <= 0:
         raise RuntimeError('window is minimized or has zero size')
-    raw = _grab(hwnd, box, flags)
+    # DPI-unaware window: its GDI surface is smaller than the physical rect.
+    scale = render_scale(hwnd)
+    size = (max(1, int(round(w / scale))), max(1, int(round(h / scale))))
+    raw = _grab(hwnd, box, flags, size)
     if not any(raw) and flags:  # PW_RENDERFULLCONTENT unsupported -> retry
-        raw = _grab(hwnd, box, 0)
-    png = _png_bytes(w, h, raw)
+        raw = _grab(hwnd, box, 0, size)
+    size = (size[0], size[1], raw)
+    nw, nh, raw = _trim_padding(*size)
+    png = _png_bytes(nw, nh, raw)
     if out:
         out = os.path.abspath(str(out))
         parent = os.path.dirname(out)
         if parent: os.makedirs(parent, exist_ok=True)
         with open(out, 'wb') as f: f.write(png)
-    return {'file': out, 'width': w, 'height': h, 'bytes': len(png),
+    return {'file': out, 'width': nw, 'height': nh, 'bytes': len(png),
+            'window_size': f'{w}x{h}', 'scale': scale,
             'blank': not any(raw), 'png': png}
 
 def shot(target='main', out='', hwnd=None, pid=None):

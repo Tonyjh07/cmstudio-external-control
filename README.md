@@ -95,6 +95,9 @@ python tools/cmstudio_ctl.py serve --port 8765
    `CMX16`（`examples/demo_auto_run.py` 就是这么做的）。
 7. `.ASM` 若存成 UTF-8，CMStudio 编辑器里的中文注释会乱码（它按 GBK 读），
    写文件时要用 GBK。
+8. 截图黑边：CMStudio 是 DPI-unaware 程序，高缩放（125%/150%）下窗口物理尺寸和它的
+   GDI 表面尺寸不一致，`PrintWindow` 只能画到逻辑尺寸。控制器会按 `系统DPI/96` 折算
+   缓冲区，输出图不含黑边；图像尺寸会小于窗口物理尺寸是这个原因，不是截漏了。
 
 ## 踩坑清单（按现象 → 原因 → 处理）
 
@@ -138,6 +141,7 @@ python tools/cmstudio_ctl.py serve --port 8765
 | 把「语法错误: 0」当成错误 | 它是成功计数，不是报错 | `is_error_line` 对计数 0 直接排除；N>0 时再补「行号…」明细 |
 | 文件对话框报错读不到正文 | shell 错误框只有「确定」按钮，文本不可读 | `shot --target error` 截图兜底 |
 | `BitBlt` 截到黑屏/被遮挡内容 | 屏幕拷贝受遮挡影响 | 用 `PrintWindow`（`PW_RENDERFULLCONTENT`），失败再退回 `BitBlt` |
+| 截图右侧/底部有大片黑边，内容只占左上角 80% | CMStudio 是 **DPI-unaware** 程序：125% 缩放下物理窗口 1024×731，但它内部 GDI 表面只有 819×585，`PrintWindow` 抓到的是后者；按物理矩形开缓冲区就多出黑边 | `render_scale()` 按 `系统DPI/96` 折算缓冲区尺寸（再兜一层 `_trim_padding`）；日志会回显 `scale: 1.25` 与 `window_size` |
 
 ## 模拟与微控模式（本课程设计的要求）
 
