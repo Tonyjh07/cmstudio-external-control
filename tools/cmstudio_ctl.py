@@ -838,8 +838,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('action', choices=list(CMD) + ['status', 'trace', 'serve',
                     'messages', 'feedback', 'dismiss', 'shot',
-                    'mode', 'setmode', 'offline', 'ensure-mode'])
+                    'mode', 'setmode', 'offline', 'ensure-mode',
+                    'locate-ram', 'setmem'])
     ap.add_argument('count', nargs='?', type=int, default=1)
+    ap.add_argument('--anchor', default='0x18',
+                    help='setmem: logical addr used as probe anchor (default 0x18)')
+    ap.add_argument('--write', action='append', default=[], metavar='ADDR=VALUE',
+                    help='setmem: memory cell to write, repeatable, e.g. 18=9300')
+    ap.add_argument('--ram-base', default='',
+                    help='setmem: physical anchor addr from locate-ram (hex)')
+    ap.add_argument('--after-file', default='',
+                    help='setmem: reload this ASM after probing, then write')
     ap.add_argument('--cmd', default='ustep')
     ap.add_argument('--steps', type=int, default=40)
     ap.add_argument('--delay', type=float, default=0.05)
@@ -901,6 +910,67 @@ def main():
         for r in results:
             r.pop('png', None)  # binary PNG is only for the HTTP bridge
         dump_feedback(results)
+        return
+    if a.action in ('locate-ram', 'setmem'):
+        import cmstudio_mem as mem
+        pid = _pid_of(hwnd)
+        ph = mem.open_process(pid)
+        try:
+            if a.action == 'locate-ram':
+                probe_dir = (os.path.dirname(a.file) if a.file else
+                             r'E:/计算机组成与系统原理/实验四')
+                rmap = mem.locate_via_probe(sys.modules[__name__], ph, probe_dir)
+                out = {'found': bool(rmap)}
+                if rmap:
+                    out.update(rmap.to_dict())
+                dump_feedback(out)
+                return
+            # setmem: need anchor physical address
+            def parse_num(s):
+                s = s.strip().lower()
+                if s.endswith('h'):
+                    return int(s[:-1], 16)
+                if s.startswith('0x'):
+                    return int(s, 16)
+                return int(s, 16)  # default: assembly-style hex
+
+            writes = []
+            for kv in a.write:
+                if '=' not in kv:
+                    raise SystemExit(f'bad --write {kv!r}, want ADDR=VALUE')
+                k2, v2 = kv.split('=', 1)
+                writes.append((parse_num(k2), parse_num(v2)))
+            if not writes:
+                raise SystemExit('setmem requires --write ADDR=VALUE')
+            if a.after_file:
+                open_file(a.after_file, hwnd)
+                time.sleep(0.4)
+                send('load', hwnd)
+                time.sleep(0.4)
+            if a.ram_base:
+                anchor = int(a.ram_base, 0)
+                rmap = mem.RamMap(anchor)
+            else:
+                rmap = mem.locate_via_probe(sys.modules[__name__], ph,
+                                            r'E:/计算机组成与系统原理/实验四')
+                if a.after_file:
+                    open_file(a.after_file, hwnd)
+                    time.sleep(0.4)
+                    send('load', hwnd)
+                    time.sleep(0.4)
+            if not rmap:
+                dump_feedback({'ok': False, 'error': 'RAM anchor not found'})
+                return
+            result = {'ok': True, 'anchor': rmap.to_dict(), 'writes': []}
+            for addr, val in writes:
+                ok = rmap.write(ph, addr, val)
+                back = rmap.read(ph, addr)
+                result['writes'].append({
+                    'addr': hex(addr), 'value': hex(val),
+                    'ok': ok, 'readback': hex(back) if back is not None else None})
+            dump_feedback(result)
+        finally:
+            mem.k.CloseHandle(ph)
         return
     n = a.steps if a.action == 'trace' else a.count
     name = a.cmd if a.action == 'trace' else a.action

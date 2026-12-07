@@ -245,6 +245,122 @@ def t_step(args):
             'trace': rows, 'errors': fb.get('errors', []),
             'error_dialogs': [d['detail'] for d in fb.get('error_dialogs', [])]}
 
+def _parse_hex(s):
+    s = str(s).strip().lower()
+    if s.endswith('h'):
+        return int(s[:-1], 16)
+    if s.startswith('0x'):
+        return int(s, 16)
+    return int(s, 16)
+
+
+def t_locate_ram(args):
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    probe_dir = args.get('probe_dir') or os.path.dirname(CMSTUDIO_EXE)
+    import cmstudio_mem as mem
+    ph = mem.open_process(ctl._pid_of(hwnd))
+    try:
+        rmap = mem.locate_via_probe(ctl, ph, probe_dir)
+        if not rmap:
+            return {'ok': False, 'error': 'RAM anchor not found'}
+        return {'ok': True, 'anchor': rmap.to_dict(),
+                'hint': '用 anchor.cell_addr_18 作为 setmem 的 anchor 参数；'
+                        '探针会覆盖当前程序，定位后请重新打开并装载正式程序'}
+    finally:
+        mem.k.CloseHandle(ph)
+
+
+def t_setmem(args):
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    writes = args.get('writes')
+    if isinstance(writes, dict):
+        writes = [{'addr': k, 'value': v} for k, v in writes.items()]
+    if not writes:
+        raise ValueError('writes required: [{addr, value}, ...]')
+    after_file = args.get('asm_path')
+    if after_file:
+        ctl.open_file(after_file, hwnd)
+        ctl.send('load', hwnd)
+        time.sleep(0.4)
+    import cmstudio_mem as mem
+    ph = mem.open_process(ctl._pid_of(hwnd))
+    try:
+        anchor = args.get('anchor')
+        if anchor:
+            rmap = mem.RamMap(_parse_hex(anchor))
+        else:
+            probe_dir = args.get('probe_dir') or os.path.dirname(after_file or '') \
+                or os.path.dirname(CMSTUDIO_EXE)
+            rmap = mem.locate_via_probe(ctl, ph, probe_dir)
+            if not rmap:
+                return {'ok': False, 'error': 'RAM anchor not found'}
+            if after_file:
+                ctl.open_file(after_file, hwnd)
+                ctl.send('load', hwnd)
+                time.sleep(0.4)
+        out = []
+        for w in writes:
+            addr = _parse_hex(w['addr'])
+            value = _parse_hex(w['value'])
+            ok = rmap.write(ph, addr, value)
+            back = rmap.read(ph, addr)
+            out.append({'addr': hex(addr), 'value': hex(value),
+                        'ok': ok, 'readback': hex(back) if back is not None else None})
+        return {'ok': all(x['ok'] for x in out), 'anchor': rmap.to_dict(),
+                'writes': out, 'registers': ctl.status(hwnd)}
+    finally:
+        mem.k.CloseHandle(ph)
+
+
+def t_patch_and_run(args):
+    """One-shot: open ASM -> load -> patch RAM cells -> run N steps -> report."""
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    asm = args['asm_path']
+    ctl.open_file(asm, hwnd)
+    ctl.send('load', hwnd)
+    time.sleep(0.4)
+    fb = ctl.feedback(hwnd, dismiss=True)
+    if fb['errors']:
+        return {'ok': False, 'stage': 'assemble', 'errors': fb['errors']}
+    writes = args.get('writes', [])
+    if isinstance(writes, dict):
+        writes = [{'addr': k, 'value': v} for k, v in writes.items()]
+    patched = []
+    if writes:
+        import cmstudio_mem as mem
+        ph = mem.open_process(ctl._pid_of(hwnd))
+        try:
+            anchor = args.get('anchor')
+            if anchor:
+                rmap = mem.RamMap(_parse_hex(anchor))
+            else:
+                probe_dir = args.get('probe_dir') or os.path.dirname(asm)
+                # locate via probe (changes program), then reload real program
+                rmap = mem.locate_via_probe(ctl, ph, probe_dir)
+                if not rmap:
+                    return {'ok': False, 'stage': 'locate'}
+                ctl.open_file(asm, hwnd)
+                ctl.send('load', hwnd)
+                time.sleep(0.4)
+            for w in writes:
+                addr = _parse_hex(w['addr'])
+                value = _parse_hex(w['value'])
+                rmap.write(ph, addr, value)
+                patched.append({'addr': hex(addr), 'value': hex(value),
+                                'readback': hex(rmap.read(ph, addr) or 0)})
+        finally:
+            mem.k.CloseHandle(ph)
+    n = int(args.get('steps', 24))
+    cmd = args.get('command', 'ustep')
+    rows = ctl.do_steps(cmd, n, 0, hwnd, False, {})
+    last = rows[-1] if rows else ctl.status(hwnd)
+    return {'ok': True, 'patched': patched, 'steps': len(rows),
+            'registers': last, 'summary': _reg_text(last)}
+
+
 def t_send_command(args):
     hwnd = ensure_cmstudio()
     ret = ctl.send(args['command'], hwnd,
@@ -314,6 +430,33 @@ TOOLS = [
     ('cm_ensure_mode', '一键确保课程设计所需模式：微程序控制(微控) + 在线 + 软件脱机模拟；已符合则不改动。',
      {'type': 'object', 'properties': {
          'micro': {'type': 'boolean', 'default': True}}}),
+    ('cm_patch_and_run', '一键：打开ASM→汇编装载→后台写RAM单元→单步运行→返回结果。用于绕过 #SET RAM 只认第一行的坑，例如补写学号单元。writes=[{addr:"18h",value:"9300h"}]。',
+     {'type': 'object', 'properties': {
+         'asm_path': {'type': 'string', 'description': 'ASM 文件绝对路径'},
+         'writes': {'type': 'array', 'description': '要写入的 RAM 单元列表',
+                    'items': {'type': 'object', 'properties': {
+                        'addr': {'type': 'string', 'description': '逻辑地址，如 18h 或 0x18'},
+                        'value': {'type': 'string', 'description': '16位值，如 9300h'}},
+                              'required': ['addr', 'value']}},
+         'anchor': {'type': 'string', 'description': '可选：locate_ram 得到的 cell_addr_18，给定时跳过探针定位'},
+         'steps': {'type': 'integer', 'default': 24},
+         'command': {'type': 'string', 'enum': ['ustep', 'tick', 'pstep', 'mstep'],
+                     'default': 'ustep'},
+         'probe_dir': {'type': 'string', 'description': '探针 ASM 所在目录（需含 MXJ2.IS），默认 ASM 所在目录'}},
+      'required': ['asm_path']}),
+    ('cm_locate_ram', '差分探针定位当前进程 RAM 物理锚点（cell_addr_18）。会临时装入两个探针程序，定位后需重新装载正式程序。全程后台。',
+     {'type': 'object', 'properties': {
+         'probe_dir': {'type': 'string', 'description': '探针 ASM 目录（需含 MXJ2.IS）'}}}),
+    ('cm_setmem', '后台直接写模型机 RAM 单元（WriteProcessMemory，无需焦点）。可配合 anchor 使用，或用 asm_path+探针自动定位后写入。',
+     {'type': 'object', 'properties': {
+         'writes': {'type': 'array', 'description': '[{addr,value}, ...]',
+                    'items': {'type': 'object', 'properties': {
+                        'addr': {'type': 'string'}, 'value': {'type': 'string'}},
+                              'required': ['addr', 'value']}},
+         'asm_path': {'type': 'string', 'description': '写入前要装载的正式 ASM（可选）'},
+         'anchor': {'type': 'string', 'description': 'locate_ram 得到的 cell_addr_18'},
+         'probe_dir': {'type': 'string'}},
+      'required': ['writes']}),
     # ---- 底层 ----
     ('cm_open_file', '后台打开 ASM 文件（不弹前台对话框）。',
      {'type': 'object', 'properties': {'asm_path': {'type': 'string'}},
@@ -356,6 +499,9 @@ HANDLERS = {
     'cm_set_mode': t_set_mode,
     'cm_set_offline': t_set_offline,
     'cm_ensure_mode': t_ensure_mode,
+    'cm_patch_and_run': t_patch_and_run,
+    'cm_locate_ram': t_locate_ram,
+    'cm_setmem': t_setmem,
     'cm_open_file': t_open_file,
     'cm_load': t_load,
     'cm_load_is': t_simple('load_is'),

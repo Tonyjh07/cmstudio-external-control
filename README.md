@@ -25,7 +25,9 @@ CMStudio（Dais-CMX16+ 计算机组成原理实验模拟器）的**外部自动�
 ```
 tools/
   cmstudio_ctl.py      CLI/HTTP 控制器（核心，零第三方依赖）
-  cmstudio_mcp.py      MCP 服务器封装（stdio，协议 2024-11-05，21 个工具）
+  cmstudio_mcp.py      MCP 服务器封装（stdio，协议 2024-11-05，24 个工具）
+  cmstudio_mem.py      RAM 缓冲区动态定位 + 后台写内存（WriteProcessMemory）
+  find_ram_buffer.py   差分法定位 RAM 物理地址（逆向工具）
   win_enum.py          窗口/控件枚举
   win_menu_info.py     菜单命令 ID 解析
   win_toolbar.py       工具栏解析
@@ -78,8 +80,32 @@ python tools/cmstudio_ctl.py serve --port 8765
 
 | 层级 | 工具 |
 |---|---|
-| 高级 | `cm_run_program`（一键：校验模式→打开→汇编→复位→运行→自动暂停→回读寄存器）、`cm_check_asm`、`cm_trace`、`cm_screenshot`（返回图片）、`cm_read_state`、`cm_get_mode`、`cm_set_mode`、`cm_set_offline`、`cm_ensure_mode` |
+| 高级 | `cm_run_program`（一键：校验模式→打开→汇编→复位→运行→自动暂停→回读寄存器）、`cm_patch_and_run`（一键：打开→汇编→写RAM→单步→回读，专治 `#SET RAM` 只认第一行）、`cm_check_asm`、`cm_trace`、`cm_screenshot`（返回图片）、`cm_read_state`、`cm_get_mode`、`cm_set_mode`、`cm_set_offline`、`cm_ensure_mode` |
+| 内存 | `cm_locate_ram`（差分探针定位 RAM 锚点）、`cm_setmem`（后台写任意 RAM 单元，无需焦点） |
 | 底层 | `cm_open_file` `cm_load` `cm_load_is` `cm_reset` `cm_run` `cm_pause` `cm_step` `cm_send_command` `cm_messages` `cm_dialogs` `cm_dismiss` `cm_list_commands` |
+
+### 后台写 RAM（绕过 `#SET RAM` 只认第一行的坑）
+
+CMStudio 源文件里写多行 `#SET RAM` 时，**只有第一行生效**，后面几行被静默忽略
+（已逆向确认：`#SET RAM` 不进 TASM 中间文件，由 CMStudio 自己解析且只处理第一条）。
+对策是在 `load` 之后用 `WriteProcessMemory` 直接补写缺失的单元，全程后台、无需焦点：
+
+```bash
+# CLI：探针自动定位 RAM 锚点 -> 重载正式程序 -> 写 0018h=9300h
+python tools/cmstudio_ctl.py setmem --after-file "E:/.../abc1.ASM" --write 18h=9300h
+```
+
+```python
+# MCP：一键打开+装载+补写+跑24拍
+cm_patch_and_run(asm_path="E:/.../abc1.ASM",
+                 writes=[{"addr": "18h", "value": "9300h"}], steps=24)
+# -> IO=99FF（生日06 + 学号93）
+```
+
+原理：RAM 是 32 位进程堆上的字节数组，逻辑地址 N 对应物理 `锚点 + N`。
+锚点每次启动都会变，故用**差分探针**（先后装入 `0018h=9300h` 和 `4400h` 两个探针程序，
+全进程唯一变化字节即 `0018h` 物理地址）动态定位，不依赖硬编码地址。
+`cm_locate_ram` 返回的 `cell_addr_18` 可传给 `cm_setmem`/`cm_patch_and_run` 的 `anchor` 复用。
 
 ## 已知坑（务必读）
 
@@ -98,6 +124,11 @@ python tools/cmstudio_ctl.py serve --port 8765
 8. 截图黑边：CMStudio 是 DPI-unaware 程序，高缩放（125%/150%）下窗口物理尺寸和它的
    GDI 表面尺寸不一致，`PrintWindow` 只能画到逻辑尺寸。控制器会按 `系统DPI/96` 折算
    缓冲区，输出图不含黑边；图像尺寸会小于窗口物理尺寸是这个原因，不是截漏了。
+9. **多行 `#SET RAM` 只有第一行生效**：CMStudio 自己解析 `#SET RAM`（不进 TASM），
+   只处理第一条，后续行静默忽略——这就是为什么"生日+学号"两个预置值只有一个生效。
+   用 `cm_setmem` / `cm_patch_and_run` 在 `load` 后补写，或用带立即数指令的模型机
+   （如 MXJ_DJ 的 `MOV CL,*`）。单层纯结构搜索定位 RAM 不可靠（大量全零区），
+   必须用差分探针；RAM 物理地址每次启动都不同，不要硬编码。
 
 ## 踩坑清单（按现象 → 原因 → 处理）
 
