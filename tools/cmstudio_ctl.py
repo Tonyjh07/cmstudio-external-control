@@ -17,6 +17,7 @@ Verifiable facts:
 Usage:
   python cmstudio_ctl.py status
   python cmstudio_ctl.py open --file "E:/.../abc.ASM"   # 后台打开，无需前台
+  python cmstudio_ctl.py load-is --is-path "E:/.../kc16.IS"
   python cmstudio_ctl.py load
   python cmstudio_ctl.py reset
   python cmstudio_ctl.py ustep [count]
@@ -761,41 +762,46 @@ def _find_child(parent, cls, text=None):
     return u.FindWindowExA(parent, 0, cls.encode('latin1'),
                            text.encode('gbk') if text else None)
 
-def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
-    """Open an ASM file fully in the background (no keyboard, no foreground).
+def _select_file_via_dialog(cmd_name, path, hwnd=None, timeout=10.0,
+                            shot_on_error='', label='Open'):
+    """后台打开 CMStudio 的原生文件选择器并自动填入 path。
 
-    Uses WM_COMMAND to show the modal Open dialog, WM_SETTEXT on its Edit
-    control, then WM_COMMAND(1, OpenButton) on the dialog. Verified on
-    CMStudio/Dais-CMStudio 2026-11-30.
+    同时服务于「文件→打开」(CMD['open']) 和
+    「文件→调入指令系统/微程序」(CMD['load_is'])。两者实测都是
+    标准 #32770 打开对话框，文件名控件为 ComboBoxEx32/ComboBox/Edit，
+    确认按钮为「打开(&O)」。
     """
     hwnd = hwnd or find_main()
     pid = _pid_of(hwnd)
-    # CMStudio's Delphi Open dialog rejects forward slashes ("文件名无效").
+    # CMStudio 的文件对话框拒绝正斜杠（会报“文件名无效”）。
     path = os.path.abspath(str(path)).replace('/', '\\')
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
-    # PostMessage, not SendMessageTimeout: the modal dialog starts its own
-    # message loop and a synchronous send would time out.
-    u.PostMessageW(hwnd, WM_COMMAND, CMD['open'], 0)
+    # 记录既有对话框，避免误抓到上一次遗留的窗口。
+    before = {h for h, _, _ in find_window('#32770', pid)}
+    # PostMessage，不用 SendMessageTimeout：模态对话框有自己的消息循环，
+    # 同步发送会超时。
+    u.PostMessageW(hwnd, WM_COMMAND, CMD[cmd_name], 0)
     dlg = 0
     deadline = time.time() + timeout
     while time.time() < deadline:
         for h, cls, txt in find_window('#32770', pid):
-            if '打开' in txt:
+            if h not in before and '打开' in txt:
                 dlg = h
                 break
-        if dlg: break
+        if dlg:
+            break
         time.sleep(0.1)
     if not dlg:
-        raise RuntimeError('Open dialog did not appear')
+        raise RuntimeError(f'{label} dialog did not appear')
 
     combo_ex = _find_child(dlg, 'ComboBoxEx32')
     combo = _find_child(combo_ex, 'ComboBox') if combo_ex else 0
     edit = _find_child(combo, 'Edit') if combo else 0
     if not edit:
-        raise RuntimeError('Open dialog filename Edit not found')
+        raise RuntimeError(f'{label} dialog filename Edit not found')
     if not u.SendMessageW(edit, WM_SETTEXT, 0, ctypes.c_wchar_p(path)):
-        raise RuntimeError('WM_SETTEXT to filename Edit failed')
+        raise RuntimeError(f'WM_SETTEXT to {label} filename Edit failed')
 
     btn = _find_child(dlg, 'Button', '打开(&O)')
     if not btn:
@@ -809,7 +815,7 @@ def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
         u.EnumChildWindows(dlg, CB(cb), 0)
         btn = found[0] if found else 0
     if not btn:
-        raise RuntimeError('Open button not found')
+        raise RuntimeError(f'{label} Open button not found')
     u.SendMessageW(dlg, WM_COMMAND, 1, btn)
 
     deadline = time.time() + timeout
@@ -818,7 +824,7 @@ def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
             return path
         # Detect a nested message/error box (e.g. 文件名无效) and surface it.
         for h, cls, txt in find_window('#32770', pid):
-            if h == dlg:
+            if h == dlg or h in before:
                 continue
             d = next((x for x in dialogs(hwnd=hwnd)
                       if int(x['hwnd'], 16) == h), None)
@@ -830,20 +836,39 @@ def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
                     detail += f' [screenshot failed: {ex}]'
             u.PostMessageW(h, WM_CLOSE, 0, 0)   # close error box
             u.PostMessageW(dlg, WM_CLOSE, 0, 0) # cancel file dialog
-            raise RuntimeError(f'Open failed: {detail or txt}')
+            raise RuntimeError(f'{label} failed: {detail or txt}')
         time.sleep(0.1)
-    raise RuntimeError('Open dialog did not close after clicking Open')
+    raise RuntimeError(f'{label} dialog did not close after clicking Open')
+
+def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
+    """Open an ASM file fully in the background (no keyboard, no foreground)."""
+    return _select_file_via_dialog('open', path, hwnd, timeout,
+                                   shot_on_error, label='Open')
+
+def load_is(path, hwnd=None, timeout=10.0, shot_on_error=''):
+    """后台执行「文件→调入指令系统/微程序」，指定 .IS 文件。
+
+    用于源程序没有 #LOAD 指令，或 #LOAD 的相对路径在 CMStudio 的
+    工作目录下找不到对应指令系统/微程序的情况。
+    """
+    return _select_file_via_dialog('load_is', path, hwnd, timeout,
+                                   shot_on_error, label='Load IS')
 
 def run_with_inputs(values, asm_path='', max_steps=200, hwnd=None,
-                    in_ir='2020', delay=0.03):
+                    in_ir='2020', delay=0.03, is_path=''):
     """装载程序并在运行时把 values 依次经 I/O 开关送入每条 IN R0,IOL。
 
     时序（实测）：IN 在取指拍 uPC=0001 把 IR 置成 IN 操作码，下一拍 uPC=0640
     才采样 IOL。必须在「取指拍（IR==in_ir, uPC==0001）」写入，再 ustep 进入执行拍。
     values: 十六进制字符串/整数列表，按程序中 IN 指令出现顺序对应。
+    is_path: 可选 .IS 路径；先经「调入指令系统/微程序」装入，适合源程序没有
+             #LOAD 或 #LOAD 相对路径找不到 IS 的情况。
     返回 {'ok','inputs','result','final','trace'}。
     """
     hwnd = hwnd or find_main()
+    if is_path:
+        load_is(is_path, hwnd)
+        time.sleep(0.4)
     if asm_path:
         open_file(asm_path, hwnd)
         time.sleep(0.4)
@@ -963,6 +988,14 @@ def serve(port):
                         shot_on_error=q.get('shot_on_error', [''])[0])
                     self._json({'ok': True, 'opened': opened,
                                 'feedback': feedback(hwnd)})
+                elif path in ('/load-is', '/load_is'):
+                    target = q.get('path', [''])[0]
+                    if not target:
+                        raise ValueError('missing path')
+                    loaded = load_is(target, hwnd,
+                        shot_on_error=q.get('shot_on_error', [''])[0])
+                    self._json({'ok': True, 'loaded': loaded,
+                                'feedback': feedback(hwnd)})
                 elif path in ('/setio', '/setreg'):
                     val = q.get('value', [''])[0]
                     if not val:
@@ -1003,7 +1036,7 @@ def serve(port):
     srv = ThreadingHTTPServer(('127.0.0.1', port), H)
     print(f'CMStudio HTTP bridge on http://127.0.0.1:{port} (Ctrl+C to stop)')
     print('GET /status | /messages | /feedback | /dismiss | /shot.png?target=main')
-    print('GET /open?path=... | /cmd/ustep?n=1 | /trace?cmd=ustep&n=40&delay=0.05')
+    print('GET /open?path=... | /load-is?path=... | /cmd/ustep?n=1 | /trace?cmd=ustep&n=40&delay=0.05')
     srv.serve_forever()
 
 def main():
@@ -1011,7 +1044,8 @@ def main():
     ap.add_argument('action', choices=list(CMD) + ['status', 'trace', 'serve',
                     'messages', 'feedback', 'dismiss', 'shot',
                     'mode', 'setmode', 'offline', 'ensure-mode',
-                    'locate-ram', 'setmem', 'setio', 'setreg', 'run-io'])
+                    'locate-ram', 'setmem', 'setio', 'setreg', 'run-io',
+                    'load-is'])
     ap.add_argument('count', nargs='?', type=int, default=1)
     ap.add_argument('--anchor', default='0x18',
                     help='setmem: logical addr used as probe anchor (default 0x18)')
@@ -1027,6 +1061,8 @@ def main():
     ap.add_argument('--out', default='')
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--file', default='', help='path for the open action')
+    ap.add_argument('--is-path', default='',
+                    help='load-is: .IS path; run-io: optional IS loaded before ASM')
     ap.add_argument('--value', default='', help='setio/setreg: value to write, e.g. 06 or 0061')
     ap.add_argument('--name', default='', help='setreg: register panel name, e.g. PC, AX, AR, IR, uPC')
     ap.add_argument('--base', type=int, default=16,
@@ -1071,6 +1107,13 @@ def main():
         print('opened', path)
         dump_feedback(feedback(hwnd))
         return
+    if a.action in ('load-is', 'load_is') and (a.is_path or a.file):
+        # load_is 也在 CMD 表里；给了路径就走文件选择器，否则下面走原始命令。
+        path = a.is_path or a.file
+        loaded = load_is(path, hwnd, shot_on_error=a.shot_on_error)
+        print('loaded IS', loaded)
+        dump_feedback(feedback(hwnd))
+        return
     if a.action == 'setio':
         if not a.value:
             raise SystemExit('setio requires --value <value>')
@@ -1088,7 +1131,8 @@ def main():
             raise SystemExit('run-io requires --inputs v1,v2,...')
         vals = [x.strip() for x in a.inputs.split(',') if x.strip()]
         r = run_with_inputs(vals, asm_path=a.file, hwnd=hwnd,
-                            max_steps=a.steps if a.steps != 40 else 45)
+                            max_steps=a.steps if a.steps != 40 else 45,
+                            is_path=a.is_path)
         if a.out:
             import json as _json
             with open(a.out, 'w', encoding='utf-8') as f:

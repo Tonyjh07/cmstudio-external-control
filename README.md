@@ -47,6 +47,9 @@ python tools/cmstudio_ctl.py status
 python tools/cmstudio_ctl.py open --file "E:/.../abc.ASM"
 python tools/cmstudio_ctl.py load
 
+# 源程序没有 #LOAD / 找不到 IS 时，先经菜单调入指令系统/微程序
+python tools/cmstudio_ctl.py load-is --is-path "E:/.../kc16.IS"
+
 # 微单步 40 步并保存轨迹 CSV
 python tools/cmstudio_ctl.py trace --steps 40 --cmd ustep --out trace.csv
 
@@ -57,7 +60,7 @@ python tools/cmstudio_ctl.py dismiss
 # 窗口截图（主窗口/报错弹窗）
 python tools/cmstudio_ctl.py shot --target main --out shot.png
 
-# HTTP 桥（/status /open /cmd/ustep /shot.png ...）
+# HTTP 桥（/status /open /load-is /cmd/ustep /shot.png ...）
 python tools/cmstudio_ctl.py serve --port 8765
 ```
 
@@ -110,6 +113,37 @@ cm_run_io(asm_path="E:/.../abc1.ASM", values=["93", "06"])
 
 **IN 输入时机（关键）**：`IN R0,IOL` 在取指拍 `uPC=0001`（IR→2020）之后、执行拍 `uPC=0640`
 才采样 IOL，`run-io` 已自动处理这个时序。手动单步时须在两拍之间写入。
+
+### 指定指令系统/微程序（`.IS`）
+
+源程序没有 `#LOAD`，或 `#LOAD "xxx.IS"` 的相对路径在 CMStudio 工作目录下找不到时，
+不必把 `.IS` 复制进 `CMX16`；可以走菜单 **文件(F) → 调入指令系统/微程序**，
+在原生「打开」选择器里直接指定绝对路径。底层是 `WM_COMMAND 0x0008` +
+标准 `#32770` 对话框自动填文件名，全程后台，无需键盘/前台。
+
+```bash
+# 单独调入 IS
+python tools/cmstudio_ctl.py load-is --is-path "E:/.../kc16.IS"
+
+# run-io 指定 IS：先调入 IS，再打开/汇编 ASM
+python tools/cmstudio_ctl.py run-io \
+  --file "E:/.../abc1.ASM" --is-path "E:/.../MXJ2.IS" --inputs 93,06
+```
+
+```python
+# MCP：底层工具
+cm_load_is(is_path="E:/.../kc16.IS")
+
+# MCP：高级工具直接带 is_path（先调入 IS，再打开/汇编）
+cm_run_program(asm_path="E:/.../abc1.ASM", is_path="E:/.../MXJ2.IS")
+cm_check_asm(asm_path="E:/.../abc1.ASM", is_path="E:/.../MXJ2.IS")
+cm_run_io(asm_path="E:/.../abc1.ASM", is_path="E:/.../MXJ2.IS", values=["93", "06"])
+```
+
+HTTP：`GET /load-is?path=<IS绝对路径>`。
+
+注意顺序：`is_path` 是在打开 ASM **之前**调入的，这样即使 ASM 里的 `#LOAD`
+路径不对，也能先让 CMStudio 装上正确的指令系统/微程序。
 
 ### 后台写 RAM（绕过 `#SET RAM` 只认第一行的坑）
 
@@ -167,7 +201,7 @@ cm_patch_and_run(asm_path="E:/.../abc1.ASM",
 | 全速运行「停不下来」 | CMStudio 无自动停机（HALT 除外），必须人工/程序暂停 | 运行后等 `wait_seconds` 再发 `pause`；`cm_run_program` 已内置 |
 | 运行中「打开」菜单没反应 | 模态文件对话框需要消息泵，运行循环占用主线程 | 打开前先 `pause`（`_ensure_paused`） |
 | 汇编后行为仍是旧程序 | CMStudio 缓存当前 `.IS`/工程 | 重新 `open` 或重启；改完 `.IS` 必须重新装载 |
-| 汇编报「用当前的指令系统/微程序无法进行汇编」 | `#LOAD "xxx.IS"` 按**源文件目录**解析，ASM 不在 `CMX16` 时找不到 IS | 把 IS 放到 ASM 同目录，或先把 ASM 暂存到 `CMX16` 再打开 |
+| 汇编报「用当前的指令系统/微程序无法进行汇编」 | `#LOAD "xxx.IS"` 按**源文件目录**解析，ASM 不在 `CMX16` 时找不到 IS；或源程序根本没有 `#LOAD` | 用 `load-is --is-path` / `cm_load_is(is_path=...)` 经菜单直接指定 IS；也可把 IS 放到 ASM 同目录再打开 |
 | 汇编报 `unrecognized instruction` 且注释是乱码 | ASM 存成了 UTF-8，CMStudio 按 GBK 读 | 源文件保存为 GBK |
 
 ### B. Delphi 对话框（最坑的一类）

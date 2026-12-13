@@ -8,7 +8,8 @@ readback, assembler feedback, and window screenshots returned as MCP images.
 Design (documented in 08-CMStudio外部控制方案.md 第10节):
   高级工具（一次到位，自动处理启动/报错/清理）:
     cm_run_program      打开 ASM -> 汇编装载 -> 复位 -> 运行 -> 读寄存器与反馈
-    cm_check_asm        只汇编查错，返回错误明细
+                        可选 is_path：先经菜单调入指令系统/微程序，适配无 #LOAD 的源程序
+    cm_check_asm        只汇编查错，返回错误明细；同样支持 is_path
     cm_trace            复位后单步跟踪 N 步，返回寄存器轨迹表
     cm_screenshot       截图主窗口/报错弹窗，返回 MCP 图像内容
     cm_read_state       读寄存器 + 信息面板 + 弹窗（纯只读）
@@ -83,12 +84,25 @@ def _ensure_paused(hwnd):
     except Exception:
         pass
 
+def _load_is_if_requested(args, hwnd):
+    """可选：先经「文件→调入指令系统/微程序」装入指定 .IS。"""
+    raw = args.get('is_path') or args.get('is_file') or ''
+    if not raw:
+        return ''
+    path = os.path.abspath(str(raw))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    ctl.load_is(path, hwnd)
+    time.sleep(0.3)
+    return path
+
 def t_run_program(args):
     path = os.path.abspath(args['asm_path'])
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
     hwnd = ensure_cmstudio()
     _ensure_paused(hwnd)
+    is_loaded = _load_is_if_requested(args, hwnd)
     mode = None
     if args.get('ensure_mode', True):
         # 课程设计要求「微控（微程序控制）+ 脱机模拟」；不匹配时才切换。
@@ -112,6 +126,7 @@ def t_run_program(args):
     return {'ok': True, 'registers': regs,
             'summary': _reg_text(regs),
             'mode_check': mode,
+            'is_loaded': is_loaded,
             'messages': fb['messages'][-20:],
             'errors': fb['errors'],
             'error_dialogs': [d['detail'] for d in fb['error_dialogs']]}
@@ -119,10 +134,13 @@ def t_run_program(args):
 def t_check_asm(args):
     path = os.path.abspath(args['asm_path'])
     hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    is_loaded = _load_is_if_requested(args, hwnd)
     ctl.open_file(path, hwnd)
     ctl.send('load', hwnd)
     fb = ctl.feedback(hwnd, dismiss=args.get('dismiss_errors', True))
     return {'ok': not (fb['errors'] or fb['error_dialogs']),
+            'is_loaded': is_loaded,
             'errors': fb['errors'],
             'error_dialogs': [d['detail'] for d in fb['error_dialogs']],
             'messages': fb['messages']}
@@ -217,6 +235,25 @@ def t_load(args):
             'errors': fb['errors'],
             'error_dialogs': [d['detail'] for d in fb['error_dialogs']],
             'messages': fb['messages']}
+
+def t_load_is(args):
+    """调入指令系统/微程序；给 is_path 时自动填文件选择器。"""
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    raw = args.get('is_path') or args.get('path') or ''
+    if not raw:
+        # 不指定路径就只打开选择器；必须 PostMessage，SendMessage 会被模态框卡住。
+        ctl.u.PostMessageW(hwnd, ctl.WM_COMMAND, ctl.CMD['load_is'], 0)
+        return {'ok': True, 'command': 'load_is',
+                'dialog_open': True, 'loaded': ''}
+    path = os.path.abspath(str(raw))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(path)
+    loaded = ctl.load_is(path, hwnd)
+    fb = ctl.feedback(hwnd)
+    return {'ok': True, 'command': 'load_is', 'loaded': loaded,
+            'messages': fb['messages'], 'errors': fb['errors'],
+            'error_dialogs': [d['detail'] for d in fb['error_dialogs']]}
 
 def t_simple(cmd_name):
     def fn(args):
@@ -351,7 +388,8 @@ def t_run_io(args):
     if not values:
         raise ValueError('values required: ["93","06"] or "93,06"')
     return ctl.run_with_inputs(values, asm_path=asm, hwnd=hwnd,
-                               max_steps=int(args.get('max_steps', 45)))
+                               max_steps=int(args.get('max_steps', 45)),
+                               is_path=args.get('is_path', ''))
 
 
 def t_patch_and_run(args):
@@ -431,17 +469,19 @@ def t_list_commands(args):
 
 TOOLS = [
     # ---- 高级 ----
-    ('cm_run_program', '一键运行 ASM 程序：后台打开→汇编装载→复位→全速运行→暂停，返回寄存器与报错。汇编失败时不开跑，直接给出错误明细。',
+    ('cm_run_program', '一键运行 ASM 程序：可选先调入 IS→后台打开→汇编装载→复位→全速运行→暂停，返回寄存器与报错。汇编失败时不开跑，直接给出错误明细。',
      {'type': 'object', 'properties': {
          'asm_path': {'type': 'string', 'description': 'ASM 文件绝对路径'},
+         'is_path': {'type': 'string', 'description': '可选 .IS 路径；先经文件→调入指令系统/微程序装入，适配源程序无 #LOAD 或 #LOAD 路径找不到 IS'},
          'wait_seconds': {'type': 'number', 'description': '运行等待秒数，默认 1.5'},
          'ensure_mode': {'type': 'boolean',
                          'description': '是否自动校验并切换到「微程序控制+脱机模拟」，默认 true'},
          'dismiss_errors': {'type': 'boolean', 'description': '是否关闭报错弹窗，默认 true'}},
       'required': ['asm_path']}),
-    ('cm_check_asm', '只汇编查错：打开并汇编 ASM，返回错误行明细，不运行。',
+    ('cm_check_asm', '只汇编查错：可选先调入 IS，再打开并汇编 ASM，返回错误行明细，不运行。',
      {'type': 'object', 'properties': {
          'asm_path': {'type': 'string'},
+         'is_path': {'type': 'string', 'description': '可选 .IS 路径，先调入指令系统/微程序'},
          'dismiss_errors': {'type': 'boolean', 'default': True}},
       'required': ['asm_path']}),
     ('cm_trace', '复位后单步跟踪：执行 N 次单步并采集每步寄存器，返回轨迹表。默认出错即停。',
@@ -490,6 +530,7 @@ TOOLS = [
     ('cm_run_io', '一键 IO 输入演示：装载 ASM → 在每条 IN R0,IOL 取指拍自动送值 → 跑到结束返回结果。values 为按 IN 顺序的值列表。',
      {'type': 'object', 'properties': {
          'asm_path': {'type': 'string', 'description': '要装载的 ASM 路径'},
+         'is_path': {'type': 'string', 'description': '可选 .IS 路径，先调入指令系统/微程序'},
          'values': {'description': '按 IN 出现顺序的值，数组或逗号分隔字符串，如 ["93","06"]'},
          'max_steps': {'type': 'integer', 'default': 45}},
       'required': ['asm_path', 'values']}),
@@ -520,8 +561,10 @@ TOOLS = [
       'required': ['asm_path']}),
     ('cm_load', '汇编并装载当前文件（等价菜单"汇编调试装载"），返回错误与信息面板。',
      {'type': 'object', 'properties': {}}),
-    ('cm_load_is', '调入指令系统/微程序 (.IS)。',
-     {'type': 'object', 'properties': {}}),
+    ('cm_load_is', '调入指令系统/微程序 (.IS)。给 is_path 时后台自动填「打开」文件选择器；不给则只弹出选择器。',
+     {'type': 'object', 'properties': {
+         'is_path': {'type': 'string', 'description': '可选 .IS 路径；path 为兼容别名'},
+         'path': {'type': 'string', 'description': 'is_path 的兼容别名'}}}),
     ('cm_reset', '复位 CPU。', {'type': 'object', 'properties': {}}),
     ('cm_run', '全速运行。', {'type': 'object', 'properties': {}}),
     ('cm_pause', '暂停运行。', {'type': 'object', 'properties': {}}),
@@ -564,7 +607,7 @@ HANDLERS = {
     'cm_run_io': t_run_io,
     'cm_open_file': t_open_file,
     'cm_load': t_load,
-    'cm_load_is': t_simple('load_is'),
+    'cm_load_is': t_load_is,
     'cm_reset': t_simple('reset'),
     'cm_run': t_simple('run'),
     'cm_pause': t_simple('pause'),
