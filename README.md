@@ -142,8 +142,12 @@ cm_run_io(asm_path="E:/.../abc1.ASM", is_path="E:/.../MXJ2.IS", values=["93", "0
 
 HTTP：`GET /load-is?path=<IS绝对路径>`。
 
-注意顺序：`is_path` 是在打开 ASM **之前**调入的，这样即使 ASM 里的 `#LOAD`
-路径不对，也能先让 CMStudio 装上正确的指令系统/微程序。
+**关键坑：先调入的 IS 会被源程序里的 `#LOAD` 覆盖。** 实测在菜单调入有效
+`MXJ2.IS` 后，再打开一个写着 `#LOAD "NO_SUCH.IS"` 的程序，汇编仍然失败。
+因此 `run-io` / `cm_run_program` / `cm_check_asm` / `cm_run_io` 带 `is_path` 时，
+会额外把 ASM 临时复制到 `.IS` 所在目录，并把 `#LOAD` 改写/补成该 IS 的文件名，
+确保汇编阶段用的就是指定 IS；临时文件在装载后自动清理。单独用 `cm_load_is`
+只负责菜单调入，不会改写后续的源程序。
 
 ### 后台写 RAM（绕过 `#SET RAM` 只认第一行的坑）
 
@@ -201,7 +205,7 @@ cm_patch_and_run(asm_path="E:/.../abc1.ASM",
 | 全速运行「停不下来」 | CMStudio 无自动停机（HALT 除外），必须人工/程序暂停 | 运行后等 `wait_seconds` 再发 `pause`；`cm_run_program` 已内置 |
 | 运行中「打开」菜单没反应 | 模态文件对话框需要消息泵，运行循环占用主线程 | 打开前先 `pause`（`_ensure_paused`） |
 | 汇编后行为仍是旧程序 | CMStudio 缓存当前 `.IS`/工程 | 重新 `open` 或重启；改完 `.IS` 必须重新装载 |
-| 汇编报「用当前的指令系统/微程序无法进行汇编」 | `#LOAD "xxx.IS"` 按**源文件目录**解析，ASM 不在 `CMX16` 时找不到 IS；或源程序根本没有 `#LOAD` | 用 `load-is --is-path` / `cm_load_is(is_path=...)` 经菜单直接指定 IS；也可把 IS 放到 ASM 同目录再打开 |
+| 汇编报「用当前的指令系统/微程序无法进行汇编」 | `#LOAD "xxx.IS"` 按**源文件目录**解析；源程序里的 `#LOAD` 在汇编阶段会覆盖先前菜单调入的 IS | 用 `run-io --is-path` / `cm_check_asm(is_path=...)` 等高级入口（自动临时副本改写 `#LOAD`）；或把 IS 放到 ASM 同目录再打开 |
 | 汇编报 `unrecognized instruction` 且注释是乱码 | ASM 存成了 UTF-8，CMStudio 按 GBK 读 | 源文件保存为 GBK |
 
 ### B. Delphi 对话框（最坑的一类）

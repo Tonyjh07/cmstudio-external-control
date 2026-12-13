@@ -96,6 +96,12 @@ def _load_is_if_requested(args, hwnd):
     time.sleep(0.3)
     return path
 
+def _prepared_asm_for_is(args, is_loaded):
+    """若指定 IS，返回临时 ASM 路径；否则返回空串。"""
+    if not is_loaded or not args.get('asm_path'):
+        return ''
+    return ctl.prepare_asm_with_is(args['asm_path'], is_loaded)
+
 def t_run_program(args):
     path = os.path.abspath(args['asm_path'])
     if not os.path.isfile(path):
@@ -103,12 +109,16 @@ def t_run_program(args):
     hwnd = ensure_cmstudio()
     _ensure_paused(hwnd)
     is_loaded = _load_is_if_requested(args, hwnd)
+    prepared = _prepared_asm_for_is(args, is_loaded)
     mode = None
     if args.get('ensure_mode', True):
         # 课程设计要求「微控（微程序控制）+ 脱机模拟」；不匹配时才切换。
         mode = ctl.ensure_mode(micro=True, hwnd=hwnd)
-    ctl.open_file(path, hwnd)
-    ctl.send('load', hwnd)
+    ctl.open_file(prepared or path, hwnd)
+    try:
+        ctl.send('load', hwnd)
+    finally:
+        ctl._discard_prepared_asm(prepared)
     fb = ctl.feedback(hwnd)
     if fb['errors'] or fb['error_dialogs']:
         return {'ok': False, 'stage': 'assemble',
@@ -136,8 +146,12 @@ def t_check_asm(args):
     hwnd = ensure_cmstudio()
     _ensure_paused(hwnd)
     is_loaded = _load_is_if_requested(args, hwnd)
-    ctl.open_file(path, hwnd)
-    ctl.send('load', hwnd)
+    prepared = _prepared_asm_for_is(args, is_loaded)
+    ctl.open_file(prepared or path, hwnd)
+    try:
+        ctl.send('load', hwnd)
+    finally:
+        ctl._discard_prepared_asm(prepared)
     fb = ctl.feedback(hwnd, dismiss=args.get('dismiss_errors', True))
     return {'ok': not (fb['errors'] or fb['error_dialogs']),
             'is_loaded': is_loaded,

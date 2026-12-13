@@ -848,11 +848,52 @@ def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
 def load_is(path, hwnd=None, timeout=10.0, shot_on_error=''):
     """后台执行「文件→调入指令系统/微程序」，指定 .IS 文件。
 
-    用于源程序没有 #LOAD 指令，或 #LOAD 的相对路径在 CMStudio 的
-    工作目录下找不到对应指令系统/微程序的情况。
+    注意：汇编器在「汇编并装载」时仍会处理源程序里的 #LOAD，可能覆盖这里
+    装入的 IS。需要强制覆盖时请用 prepare_asm_with_is() 生成临时副本。
     """
     return _select_file_via_dialog('load_is', path, hwnd, timeout,
                                    shot_on_error, label='Load IS')
+
+_LOAD_DIRECTIVE_RE = re.compile(rb'(?im)^[ \t]*#LOAD\b[^\r\n]*')
+
+def prepare_asm_with_is(asm_path, is_path):
+    """生成临时 ASM：放在 IS 同目录，并把 #LOAD 指向该 IS。
+
+    CMStudio 的汇编器在 load 阶段才处理 #LOAD；实测即使之前用菜单调入过 IS，
+    源程序里的 #LOAD 仍会在汇编时覆盖它。无 #LOAD 时汇编器又会在 ASM 所在
+    目录找默认 IS。因此强制指定 IS 时，最稳妥的是把 ASM 临时复制到 IS 目录，
+    并改写/补上 #LOAD 为该 IS 的文件名。其他内容（含注释和 #SET）保持不变。
+    """
+    asm_path = os.path.abspath(str(asm_path))
+    is_path = os.path.abspath(str(is_path))
+    if not os.path.isfile(asm_path):
+        raise FileNotFoundError(asm_path)
+    if not os.path.isfile(is_path):
+        raise FileNotFoundError(is_path)
+    with open(asm_path, 'rb') as f:
+        data = f.read()
+    nl = b'\r\n' if b'\r\n' in data else b'\n'
+    directive = b'#LOAD "' + os.path.basename(is_path).encode('gbk') + b'"'
+    if _LOAD_DIRECTIVE_RE.search(data):
+        data = _LOAD_DIRECTIVE_RE.sub(directive, data)
+    else:
+        data = directive + nl + data
+    import tempfile
+    stem, ext = os.path.splitext(os.path.basename(asm_path))
+    fd, out = tempfile.mkstemp(prefix=f'.{stem}.is_', suffix=ext,
+                               dir=os.path.dirname(is_path))
+    os.close(fd)
+    with open(out, 'wb') as f:
+        f.write(data)
+    return out
+
+def _discard_prepared_asm(path):
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass  # CMStudio 可能仍持有句柄；留着不影响已装载的程序
 
 def run_with_inputs(values, asm_path='', max_steps=200, hwnd=None,
                     in_ir='2020', delay=0.03, is_path=''):
@@ -861,52 +902,59 @@ def run_with_inputs(values, asm_path='', max_steps=200, hwnd=None,
     时序（实测）：IN 在取指拍 uPC=0001 把 IR 置成 IN 操作码，下一拍 uPC=0640
     才采样 IOL。必须在「取指拍（IR==in_ir, uPC==0001）」写入，再 ustep 进入执行拍。
     values: 十六进制字符串/整数列表，按程序中 IN 指令出现顺序对应。
-    is_path: 可选 .IS 路径；先经「调入指令系统/微程序」装入，适合源程序没有
-             #LOAD 或 #LOAD 相对路径找不到 IS 的情况。
+    is_path: 可选 .IS 路径；先经「调入指令系统/微程序」装入，并把 ASM 临时复制到
+             IS 目录、改写 #LOAD 指向该 IS，避免汇编阶段被源程序原有 #LOAD 覆盖。
     返回 {'ok','inputs','result','final','trace'}。
     """
     hwnd = hwnd or find_main()
-    if is_path:
-        load_is(is_path, hwnd)
-        time.sleep(0.4)
-    if asm_path:
-        open_file(asm_path, hwnd)
-        time.sleep(0.4)
-        send('load', hwnd)
-        time.sleep(0.4)
-        fb = feedback(hwnd)
-        if fb['errors']:
-            return {'ok': False, 'stage': 'assemble', 'errors': fb['errors']}
-    send('reset', hwnd)
-    time.sleep(0.2)
+    prepared = ''
+    try:
+        if is_path:
+            load_is(is_path, hwnd)
+            time.sleep(0.4)
+            if asm_path:
+                prepared = prepare_asm_with_is(asm_path, is_path)
+                asm_path = prepared
+        if asm_path:
+            open_file(asm_path, hwnd)
+            time.sleep(0.4)
+            send('load', hwnd)
+            time.sleep(0.4)
+            fb = feedback(hwnd)
+            if fb['errors']:
+                return {'ok': False, 'stage': 'assemble', 'errors': fb['errors']}
+        send('reset', hwnd)
+        time.sleep(0.2)
 
-    inputs = [('%04X' % (v if isinstance(v, int) else int(str(v).lower().rstrip('h'), 16)))
-              for v in values]
-    idx = 0
-    trace = []
-    prev = status(hwnd)
-    for step in range(max_steps):
-        s = prev
-        trace.append(dict(s))
-        # 取指拍且当前 IR 是 IN 操作码 → 在下一拍采样前写入第 idx 个值
-        if (s.get('IR') or '').upper() == in_ir.upper() and s.get('uPC') == '0001' \
-                and idx < len(inputs):
-            setio(inputs[idx], hwnd)
-            trace.append({'event': 'setio', 'index': idx, 'value': inputs[idx]})
-            idx += 1
-        # 停机：取指拍且 JMP 自环（IR=A0A0 且 PC 不变）或达到指令末尾
-        send('ustep', hwnd)
-        if delay: time.sleep(delay)
+        inputs = [('%04X' % (v if isinstance(v, int) else int(str(v).lower().rstrip('h'), 16)))
+                  for v in values]
+        idx = 0
+        trace = []
         prev = status(hwnd)
-        if step > 4 and prev.get('uPC') == '0001' and prev.get('IR') == in_ir \
-                and idx >= len(inputs) and step > 10:
-            # 输入已全部送完且再次回到 IN 取指，视为程序循环/结束
-            pass
-    final = status(hwnd)
-    io = final.get('IO') or ''
-    return {'ok': True, 'inputs': inputs, 'injected': idx,
-            'result': {'IO': io, 'IOH': io[:2] if len(io) == 4 else io},
-            'final': final, 'trace': trace}
+        for step in range(max_steps):
+            s = prev
+            trace.append(dict(s))
+            # 取指拍且当前 IR 是 IN 操作码 → 在下一拍采样前写入第 idx 个值
+            if (s.get('IR') or '').upper() == in_ir.upper() and s.get('uPC') == '0001' \
+                    and idx < len(inputs):
+                setio(inputs[idx], hwnd)
+                trace.append({'event': 'setio', 'index': idx, 'value': inputs[idx]})
+                idx += 1
+            # 停机：取指拍且 JMP 自环（IR=A0A0 且 PC 不变）或达到指令末尾
+            send('ustep', hwnd)
+            if delay: time.sleep(delay)
+            prev = status(hwnd)
+            if step > 4 and prev.get('uPC') == '0001' and prev.get('IR') == in_ir \
+                    and idx >= len(inputs) and step > 10:
+                # 输入已全部送完且再次回到 IN 取指，视为程序循环/结束
+                pass
+        final = status(hwnd)
+        io = final.get('IO') or ''
+        return {'ok': True, 'inputs': inputs, 'injected': idx,
+                'result': {'IO': io, 'IOH': io[:2] if len(io) == 4 else io},
+                'final': final, 'trace': trace}
+    finally:
+        _discard_prepared_asm(prepared)
 
 def do_steps(name, count, delay=0.0, hwnd=None, check_errors=False,
              feedback_out=None):
