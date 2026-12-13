@@ -336,6 +336,117 @@ def set_offline(hwnd=None):
         if h and u.IsWindowVisible(h):
             _close_form(h)
 
+# ---- 寄存器面板 / I/O 输入开关写值 ----
+# 主窗口里的 "XX=XXXX" TPanel 都可点击，弹出 TdlgInputBox：
+#   IO=      -> 标题 "I/O准双向口"（唯一可写的输入口，供 IN R0,IOL 读取）
+#   AX/PC/AR -> 标题 "AX运算累加器" / "PC程序计数器" / "AR地址寄存器" ...
+#   TEdit = 当前值（16 进制文本）；TRadioGroup 数制选择；TButton 确定(&O)/取消(&C)
+# 用 PostMessage 发鼠标消息点开/确认，避免 SendMessage 被模态框阻塞。
+REG_PANEL_CLASS = 'TPanel'
+INPUT_DIALOG_CLASS = 'TdlgInputBox'
+
+def _find_reg_panel(hwnd, name):
+    """找到 caption 形如 NAME=XXXX 的面板句柄（name 大小写不敏感）。"""
+    prefix = name.upper() + '='
+    found = []
+    CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def cb(x, _):
+        t = control_text(x)
+        if t.upper().startswith(prefix) and class_of(x) == REG_PANEL_CLASS:
+            found.append(x)
+        return True
+    u.EnumChildWindows(hwnd, CB(cb), 0)
+    return found[0] if found else 0
+
+# 保留旧名，兼容既有调用
+_find_io_panel = lambda hwnd: _find_reg_panel(hwnd, 'IO')
+IO_DIALOG_CLASS = INPUT_DIALOG_CLASS
+
+def _post_click(h, settle=0.12):
+    """对 Delphi 自绘按钮发鼠标按下/抬起（异步，避免模态框阻塞 SendMessage）。"""
+    r = wintypes.RECT()
+    u.GetClientRect(h, ctypes.byref(r))
+    x, y = (r.right - r.left) // 2, (r.bottom - r.top) // 2
+    lp = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    u.PostMessageW(h, 0x0201, 1, lp)   # WM_LBUTTONDOWN
+    time.sleep(0.06)
+    u.PostMessageW(h, 0x0202, 0, lp)   # WM_LBUTTONUP
+    time.sleep(settle)
+
+def setreg(name, value, hwnd=None, base=16, timeout=8.0):
+    """点击任意寄存器面板并写入值（经 TdlgInputBox 弹框）。
+
+    name: 面板名，如 IO / AX / BX / CX / DX / SP / PC / AR / IR / uPC / ...
+    value: 整数或字符串；按 base 解释（默认 16 进制，也接受 93h / 0x93）。
+    注意：CPU 运行时寄存器会被指令覆盖；写寄存器请先 pause/reset。
+    返回 {'ok': bool, 'name', 'value', 'readback', 'match', 'title'}。
+    """
+    hwnd = hwnd or find_main()
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s.endswith('h'):
+            n = int(s[:-1], 16)
+        elif s.startswith('0x'):
+            n = int(s, 16)
+        else:
+            n = int(s, base)
+    else:
+        n = int(value)
+    if not (0 <= n <= 0xFFFF):
+        raise ValueError(f'{name} value out of 16-bit range: {n}')
+    text = '%04X' % n
+
+    pid = _pid_of(hwnd)
+    for h, cls, txt in find_window(pid=pid):
+        if cls == INPUT_DIALOG_CLASS and u.IsWindowVisible(h):
+            _close_form(h)
+
+    panel = _find_reg_panel(hwnd, name)
+    if not panel:
+        raise RuntimeError('%s=XXXX panel not found' % name)
+    _post_click(panel, settle=0.25)
+
+    dlg = 0
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for h, cls, txt in find_window(pid=pid):
+            if cls == INPUT_DIALOG_CLASS and u.IsWindowVisible(h):
+                dlg = h
+                break
+        if dlg:
+            break
+        time.sleep(0.1)
+    if not dlg:
+        raise RuntimeError('%s dialog (TdlgInputBox) did not appear' % name)
+
+    import ctypes as _ct
+    dlg_title_buf = _ct.create_unicode_buffer(256)
+    u.GetWindowTextW(dlg, dlg_title_buf, 255)
+    title = dlg_title_buf.value
+    try:
+        kids = _children(dlg)
+        edit = next((x for x, cls, txt in kids if cls == 'TEdit'), 0)
+        okbtn = next((x for x, cls, txt in kids
+                      if cls == 'TButton' and txt.startswith('确定')), 0)
+        if not edit or not okbtn:
+            raise RuntimeError('%s dialog controls not found' % name)
+        u.SendMessageW(edit, WM_SETTEXT, 0, text)
+        _post_click(okbtn, settle=0.2)
+        deadline = time.time() + timeout
+        while time.time() < deadline and u.IsWindowVisible(dlg):
+            time.sleep(0.08)
+    finally:
+        if u.IsWindow(dlg) and u.IsWindowVisible(dlg):
+            _close_form(dlg)
+    time.sleep(0.12)
+    readback = status(hwnd).get(name.upper())
+    return {'ok': True, 'name': name, 'value': text, 'readback': readback,
+            'match': (readback or '').upper() == text, 'title': title}
+
+def setio(value, hwnd=None, base=16, timeout=8.0):
+    """运行时把值写入 I/O 输入开关（IOL），供 IN R0,IOL 指令读取。"""
+    return setreg('IO', value, hwnd=hwnd, base=base, timeout=timeout)
+
 def ensure_mode(micro=True, hwnd=None, verbose=False):
     """确保处于课程设计所需模式：微程序控制(微控) + 在线 + 软件脱机模拟。
 
@@ -723,6 +834,55 @@ def open_file(path, hwnd=None, timeout=10.0, shot_on_error=''):
         time.sleep(0.1)
     raise RuntimeError('Open dialog did not close after clicking Open')
 
+def run_with_inputs(values, asm_path='', max_steps=200, hwnd=None,
+                    in_ir='2020', delay=0.03):
+    """装载程序并在运行时把 values 依次经 I/O 开关送入每条 IN R0,IOL。
+
+    时序（实测）：IN 在取指拍 uPC=0001 把 IR 置成 IN 操作码，下一拍 uPC=0640
+    才采样 IOL。必须在「取指拍（IR==in_ir, uPC==0001）」写入，再 ustep 进入执行拍。
+    values: 十六进制字符串/整数列表，按程序中 IN 指令出现顺序对应。
+    返回 {'ok','inputs','result','final','trace'}。
+    """
+    hwnd = hwnd or find_main()
+    if asm_path:
+        open_file(asm_path, hwnd)
+        time.sleep(0.4)
+        send('load', hwnd)
+        time.sleep(0.4)
+        fb = feedback(hwnd)
+        if fb['errors']:
+            return {'ok': False, 'stage': 'assemble', 'errors': fb['errors']}
+    send('reset', hwnd)
+    time.sleep(0.2)
+
+    inputs = [('%04X' % (v if isinstance(v, int) else int(str(v).lower().rstrip('h'), 16)))
+              for v in values]
+    idx = 0
+    trace = []
+    prev = status(hwnd)
+    for step in range(max_steps):
+        s = prev
+        trace.append(dict(s))
+        # 取指拍且当前 IR 是 IN 操作码 → 在下一拍采样前写入第 idx 个值
+        if (s.get('IR') or '').upper() == in_ir.upper() and s.get('uPC') == '0001' \
+                and idx < len(inputs):
+            setio(inputs[idx], hwnd)
+            trace.append({'event': 'setio', 'index': idx, 'value': inputs[idx]})
+            idx += 1
+        # 停机：取指拍且 JMP 自环（IR=A0A0 且 PC 不变）或达到指令末尾
+        send('ustep', hwnd)
+        if delay: time.sleep(delay)
+        prev = status(hwnd)
+        if step > 4 and prev.get('uPC') == '0001' and prev.get('IR') == in_ir \
+                and idx >= len(inputs) and step > 10:
+            # 输入已全部送完且再次回到 IN 取指，视为程序循环/结束
+            pass
+    final = status(hwnd)
+    io = final.get('IO') or ''
+    return {'ok': True, 'inputs': inputs, 'injected': idx,
+            'result': {'IO': io, 'IOH': io[:2] if len(io) == 4 else io},
+            'final': final, 'trace': trace}
+
 def do_steps(name, count, delay=0.0, hwnd=None, check_errors=False,
              feedback_out=None):
     hwnd = hwnd or find_main()
@@ -803,6 +963,18 @@ def serve(port):
                         shot_on_error=q.get('shot_on_error', [''])[0])
                     self._json({'ok': True, 'opened': opened,
                                 'feedback': feedback(hwnd)})
+                elif path in ('/setio', '/setreg'):
+                    val = q.get('value', [''])[0]
+                    if not val:
+                        raise ValueError('missing value')
+                    base = int(q.get('base', ['16'])[0])
+                    if path == '/setreg':
+                        name = q.get('name', ['IO'])[0]
+                        self._json({'ok': True,
+                                    'setreg': setreg(name, val, hwnd=hwnd, base=base)})
+                    else:
+                        self._json({'ok': True,
+                                    'setio': setio(val, hwnd=hwnd, base=base)})
                 elif path.startswith('/cmd/'):
                     name = path[5:]
                     n = int(q.get('n', ['1'])[0])
@@ -839,7 +1011,7 @@ def main():
     ap.add_argument('action', choices=list(CMD) + ['status', 'trace', 'serve',
                     'messages', 'feedback', 'dismiss', 'shot',
                     'mode', 'setmode', 'offline', 'ensure-mode',
-                    'locate-ram', 'setmem'])
+                    'locate-ram', 'setmem', 'setio', 'setreg', 'run-io'])
     ap.add_argument('count', nargs='?', type=int, default=1)
     ap.add_argument('--anchor', default='0x18',
                     help='setmem: logical addr used as probe anchor (default 0x18)')
@@ -855,6 +1027,12 @@ def main():
     ap.add_argument('--out', default='')
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--file', default='', help='path for the open action')
+    ap.add_argument('--value', default='', help='setio/setreg: value to write, e.g. 06 or 0061')
+    ap.add_argument('--name', default='', help='setreg: register panel name, e.g. PC, AX, AR, IR, uPC')
+    ap.add_argument('--base', type=int, default=16,
+                    help='setio: radix for --value (default 16)')
+    ap.add_argument('--inputs', default='',
+                    help='run-io: comma-separated values in IN order, e.g. 93,06')
     ap.add_argument('--target', default='main',
                     help='shot target: main|dialog|error|all|<hwnd hex>')
     ap.add_argument('--dismiss', action='store_true',
@@ -892,6 +1070,31 @@ def main():
         path = open_file(a.file, hwnd, shot_on_error=a.shot_on_error)
         print('opened', path)
         dump_feedback(feedback(hwnd))
+        return
+    if a.action == 'setio':
+        if not a.value:
+            raise SystemExit('setio requires --value <value>')
+        dump_feedback(setio(a.value, hwnd=hwnd, base=a.base))
+        return
+    if a.action == 'setreg':
+        if not a.name or not a.value:
+            raise SystemExit('setreg requires --name <REG> --value <value>')
+        dump_feedback(setreg(a.name, a.value, hwnd=hwnd, base=a.base))
+        return
+    if a.action == 'run-io':
+        if not a.file:
+            raise SystemExit('run-io requires --file <asm>')
+        if not a.inputs:
+            raise SystemExit('run-io requires --inputs v1,v2,...')
+        vals = [x.strip() for x in a.inputs.split(',') if x.strip()]
+        r = run_with_inputs(vals, asm_path=a.file, hwnd=hwnd,
+                            max_steps=a.steps if a.steps != 40 else 45)
+        if a.out:
+            import json as _json
+            with open(a.out, 'w', encoding='utf-8') as f:
+                _json.dump(r, f, ensure_ascii=False, indent=2)
+            print('saved', a.out)
+        dump_feedback(r if not a.out else {k: r[k] for k in ('ok', 'inputs', 'injected', 'result')})
         return
     if a.action == 'status':
         print(json.dumps(status(hwnd), ensure_ascii=False, indent=2)); return

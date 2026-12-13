@@ -314,6 +314,46 @@ def t_setmem(args):
         mem.k.CloseHandle(ph)
 
 
+def t_setio(args):
+    """运行时把值写入 I/O 输入开关（点击 IO=XXXX 面板 → TdlgInputBox）。"""
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    if 'value' not in args:
+        raise ValueError('value required')
+    base = int(args.get('base', 16))
+    result = ctl.setio(args['value'], hwnd=hwnd, base=base)
+    result['registers'] = ctl.status(hwnd)
+    return result
+
+
+def t_setreg(args):
+    """点击任意寄存器面板并写入值（IO/AX/BX/CX/DX/SP/PC/AR/IR/uPC...）。"""
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    if 'name' not in args or 'value' not in args:
+        raise ValueError('name and value required')
+    result = ctl.setreg(args['name'], args['value'], hwnd=hwnd,
+                        base=int(args.get('base', 16)))
+    result['registers'] = ctl.status(hwnd)
+    return result
+
+
+def t_run_io(args):
+    """一键：装载程序 → 运行时把 values 依次经 IO 开关送入每条 IN R0,IOL → 报告结果。"""
+    hwnd = ensure_cmstudio()
+    _ensure_paused(hwnd)
+    asm = args.get('asm_path')
+    if not asm:
+        raise ValueError('asm_path required')
+    values = args.get('values')
+    if isinstance(values, str):
+        values = [x.strip() for x in values.split(',') if x.strip()]
+    if not values:
+        raise ValueError('values required: ["93","06"] or "93,06"')
+    return ctl.run_with_inputs(values, asm_path=asm, hwnd=hwnd,
+                               max_steps=int(args.get('max_steps', 45)))
+
+
 def t_patch_and_run(args):
     """One-shot: open ASM -> load -> patch RAM cells -> run N steps -> report."""
     hwnd = ensure_cmstudio()
@@ -447,6 +487,23 @@ TOOLS = [
     ('cm_locate_ram', '差分探针定位当前进程 RAM 物理锚点（cell_addr_18）。会临时装入两个探针程序，定位后需重新装载正式程序。全程后台。',
      {'type': 'object', 'properties': {
          'probe_dir': {'type': 'string', 'description': '探针 ASM 目录（需含 MXJ2.IS）'}}}),
+    ('cm_run_io', '一键 IO 输入演示：装载 ASM → 在每条 IN R0,IOL 取指拍自动送值 → 跑到结束返回结果。values 为按 IN 顺序的值列表。',
+     {'type': 'object', 'properties': {
+         'asm_path': {'type': 'string', 'description': '要装载的 ASM 路径'},
+         'values': {'description': '按 IN 出现顺序的值，数组或逗号分隔字符串，如 ["93","06"]'},
+         'max_steps': {'type': 'integer', 'default': 45}},
+      'required': ['asm_path', 'values']}),
+    ('cm_setreg', '点击任意寄存器面板写值：IO/AX/BX/CX/DX/SP/PC/AR/IR/uPC 等。写前先 pause/reset，避免被微指令覆盖。',
+     {'type': 'object', 'properties': {
+         'name': {'type': 'string', 'description': '面板名，如 IO/AX/PC/AR'},
+         'value': {'type': 'string', 'description': '写入值，按 base 解释'},
+         'base': {'type': 'integer', 'default': 16}},
+      'required': ['name', 'value']}),
+    ('cm_setio', '运行时把值写入 I/O 输入开关（点 IO=XXXX 面板弹框填值）。供 IN R0,IOL 读取；value 按 base 进制解释，默认 16。',
+     {'type': 'object', 'properties': {
+         'value': {'type': 'string', 'description': '写入值，如 "06" 或 "93"，按 base 解释'},
+         'base': {'type': 'integer', 'default': 16, 'description': 'value 的进制，默认 16'}},
+      'required': ['value']}),
     ('cm_setmem', '后台直接写模型机 RAM 单元（WriteProcessMemory，无需焦点）。可配合 anchor 使用，或用 asm_path+探针自动定位后写入。',
      {'type': 'object', 'properties': {
          'writes': {'type': 'array', 'description': '[{addr,value}, ...]',
@@ -502,6 +559,9 @@ HANDLERS = {
     'cm_patch_and_run': t_patch_and_run,
     'cm_locate_ram': t_locate_ram,
     'cm_setmem': t_setmem,
+    'cm_setio': t_setio,
+    'cm_setreg': t_setreg,
+    'cm_run_io': t_run_io,
     'cm_open_file': t_open_file,
     'cm_load': t_load,
     'cm_load_is': t_simple('load_is'),

@@ -25,7 +25,7 @@ CMStudio（Dais-CMX16+ 计算机组成原理实验模拟器）的**外部自动�
 ```
 tools/
   cmstudio_ctl.py      CLI/HTTP 控制器（核心，零第三方依赖）
-  cmstudio_mcp.py      MCP 服务器封装（stdio，协议 2024-11-05，24 个工具）
+  cmstudio_mcp.py      MCP 服务器封装（stdio，协议 2024-11-05，27 个工具）
   cmstudio_mem.py      RAM 缓冲区动态定位 + 后台写内存（WriteProcessMemory）
   find_ram_buffer.py   差分法定位 RAM 物理地址（逆向工具）
   win_enum.py          窗口/控件枚举
@@ -82,7 +82,34 @@ python tools/cmstudio_ctl.py serve --port 8765
 |---|---|
 | 高级 | `cm_run_program`（一键：校验模式→打开→汇编→复位→运行→自动暂停→回读寄存器）、`cm_patch_and_run`（一键：打开→汇编→写RAM→单步→回读，专治 `#SET RAM` 只认第一行）、`cm_check_asm`、`cm_trace`、`cm_screenshot`（返回图片）、`cm_read_state`、`cm_get_mode`、`cm_set_mode`、`cm_set_offline`、`cm_ensure_mode` |
 | 内存 | `cm_locate_ram`（差分探针定位 RAM 锚点）、`cm_setmem`（后台写任意 RAM 单元，无需焦点） |
+| IO/寄存器 | `cm_setio`（写 I/O 输入开关）、`cm_setreg`（写任意寄存器面板）、`cm_run_io`（一键：装载→在每条 IN 取指拍送值→跑完报告） |
 | 底层 | `cm_open_file` `cm_load` `cm_load_is` `cm_reset` `cm_run` `cm_pause` `cm_step` `cm_send_command` `cm_messages` `cm_dialogs` `cm_dismiss` `cm_list_commands` |
+
+### 运行时写 IO 输入开关 / 寄存器面板
+
+主窗口里 `IO=XXXX`、`AX=XXXX`、`PC=XXXX` 等面板**都可点击弹出输入框直接改值**
+（`TdlgInputBox`，标题如 "I/O准双向口" / "PC程序计数器"）。
+底层用 `PostMessage` 发鼠标消息（`SendMessage` 会被模态框阻塞），输入框写 16 进制文本。
+
+```bash
+# CLI：写一值到 IO 输入开关，供 IN R0,IOL 读取
+python tools/cmstudio_ctl.py setio --value 93
+# 写任意寄存器面板（写前先 reset/pause，避免被微指令覆盖）
+python tools/cmstudio_ctl.py setreg --name PC --value 0050
+# 一键：装载程序 → 在每条 IN 取指拍自动送值 → 跑完（实验四任务一 IO 输入版）
+python tools/cmstudio_ctl.py run-io --file "E:/.../abc1.ASM" --inputs 93,06
+# -> {"IO":"9906","IOH":"99"}  高字节 99 = 93+06
+```
+
+```python
+# MCP
+cm_setio(value="93")
+cm_setreg(name="PC", value="0050")
+cm_run_io(asm_path="E:/.../abc1.ASM", values=["93", "06"])
+```
+
+**IN 输入时机（关键）**：`IN R0,IOL` 在取指拍 `uPC=0001`（IR→2020）之后、执行拍 `uPC=0640`
+才采样 IOL，`run-io` 已自动处理这个时序。手动单步时须在两拍之间写入。
 
 ### 后台写 RAM（绕过 `#SET RAM` 只认第一行的坑）
 
